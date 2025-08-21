@@ -1,0 +1,26 @@
+{
+  "expo": {
+    "name": "TripTracker",
+    "slug": "triptracker",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "splash": {
+      "backgroundColor": "#1a1a1a"
+    },
+    "plugins": [
+      "expo-location",
+      "expo-task-manager"
+    ],
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.yourcompany.triptracker"
+    },
+    "android": {
+      "package": "com.yourcompany.triptracker"
+    },
+    "web": {
+      "bundler": "metro"
+    }
+  }
+}
