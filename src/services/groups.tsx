@@ -15,6 +15,8 @@ interface GroupContextType {
   createGroup: (name: string, settings?: Partial<GroupSettings>) => Promise<{ group?: Group; error?: string }>
   joinGroup: (code: string) => Promise<{ group?: Group; error?: string }>
   leaveGroup: (groupId: string) => Promise<{ error?: string }>
+  endTrip: (groupId: string) => Promise<{ error?: string }>
+  deleteGroup: (groupId: string) => Promise<{ error?: string }>
   setActiveGroup: (group: Group | null) => Promise<void>
   updateGroupSettings: (groupId: string, settings: Partial<GroupSettings>) => Promise<{ error?: string }>
   removeGroupMember: (groupId: string, userId: string) => Promise<{ error?: string }>
@@ -184,6 +186,52 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  const endTrip = async (groupId: string): Promise<{ error?: string }> => {
+    if (!user) return { error: "User not authenticated" }
+    try {
+      // Mark group inactive (owner only per RLS)
+      const { error } = await supabase
+        .from('groups')
+        .update({ is_active: false })
+        .eq('id', groupId)
+        .eq('owner_id', user.id)
+
+      if (error) return { error: error.message }
+
+      // Optionally clear recent location updates for cleaner UI (not required)
+      // await supabase.from('location_updates').delete().eq('group_id', groupId)
+
+      await loadUserGroups()
+      return {}
+    } catch (e: any) {
+      console.error('Error ending trip:', e)
+      return { error: e.message || 'Failed to end trip' }
+    }
+  }
+
+  const deleteGroup = async (groupId: string): Promise<{ error?: string }> => {
+    if (!user) return { error: "User not authenticated" }
+    try {
+      // Only owner can delete; cascade removes related rows due to FK ON DELETE CASCADE in schema
+      const { error } = await supabase
+        .from('groups')
+        .delete()
+        .eq('id', groupId)
+        .eq('owner_id', user.id)
+
+      if (error) return { error: error.message }
+
+      if (activeGroup?.id === groupId) {
+        await setActiveGroup(null)
+      }
+      await loadUserGroups()
+      return {}
+    } catch (e: any) {
+      console.error('Error deleting group:', e)
+      return { error: e.message || 'Failed to delete group' }
+    }
+  }
+
   const setActiveGroup = async (group: Group | null) => {
     setActiveGroupState(group)
     if (group) {
@@ -263,8 +311,8 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
 
       if (error) throw error
 
-      const userGroups = data?.map((item) => item.group).filter(Boolean) || []
-      setGroups(userGroups)
+  const userGroups = (data?.map((item: any) => item.group as Group).filter(Boolean) as Group[]) || []
+  setGroups(userGroups)
     } catch (error) {
       console.error("Error loading user groups:", error)
     }
@@ -306,6 +354,8 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
         createGroup,
         joinGroup,
         leaveGroup,
+  endTrip,
+  deleteGroup,
         setActiveGroup,
         updateGroupSettings,
         removeGroupMember,

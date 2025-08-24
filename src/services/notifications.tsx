@@ -3,42 +3,25 @@
 import type React from "react"
 import { createContext, useContext, useEffect, useState, useRef } from "react"
 import * as Notifications from "expo-notifications"
-import { Alert, AppState, type AppStateStatus } from "react-native"
+import { Alert, AppState, type AppStateStatus, Linking } from "react-native"
 import { supabase } from "./supabase"
 import { useAuth } from "./auth"
+import { useGroups } from "./groups"
 import AsyncStorage from "@react-native-async-storage/async-storage"
 
 Notifications.setNotificationHandler({
   handleNotification: async (notification) => {
     const data = notification.request.content.data
-
-    // Handle different notification types
+    const base = { shouldShowAlert: true as const, shouldPlaySound: true as const, shouldSetBadge: false as const, shouldShowBanner: true as const, shouldShowList: true as const }
     switch (data?.type) {
       case "proximity":
-        return {
-          shouldShowAlert: true,
-          shouldPlaySound: true,
-          shouldSetBadge: false,
-          priority: Notifications.AndroidNotificationPriority.HIGH,
-        }
+        return base
       case "group_event":
-        return {
-          shouldShowAlert: true,
-          shouldPlaySound: true,
-          shouldSetBadge: true,
-        }
+        return { ...base, shouldSetBadge: true as const }
       case "battery_optimization":
-        return {
-          shouldShowAlert: true,
-          shouldPlaySound: false,
-          shouldSetBadge: false,
-        }
+        return { ...base, shouldPlaySound: false as const }
       default:
-        return {
-          shouldShowAlert: true,
-          shouldPlaySound: true,
-          shouldSetBadge: false,
-        }
+        return base
     }
   },
 })
@@ -91,9 +74,11 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
   const [settings, setSettings] = useState<NotificationSettings>(defaultSettings)
 
   const { user } = useAuth()
+  const { groups } = useGroups()
   const appState = useRef(AppState.currentState)
-  const notificationListener = useRef<Notifications.Subscription>()
-  const responseListener = useRef<Notifications.Subscription>()
+  const notificationListener = useRef<Notifications.Subscription | null>(null)
+  const responseListener = useRef<Notifications.Subscription | null>(null)
+  const sosChannelsRef = useRef<any[]>([])
 
   useEffect(() => {
     loadSettings()
@@ -103,17 +88,65 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       registerForPushNotifications()
     }
 
-    notificationListener.current = Notifications.addNotificationReceivedListener(handleNotificationReceived)
-    responseListener.current = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse)
+  notificationListener.current = Notifications.addNotificationReceivedListener(handleNotificationReceived)
+  responseListener.current = Notifications.addNotificationResponseReceivedListener(handleNotificationResponse)
 
     const subscription = AppState.addEventListener("change", handleAppStateChange)
 
     return () => {
       subscription?.remove()
-      notificationListener.current && Notifications.removeNotificationSubscription(notificationListener.current)
-      responseListener.current && Notifications.removeNotificationSubscription(responseListener.current)
+  if (notificationListener.current) Notifications.removeNotificationSubscription(notificationListener.current)
+  if (responseListener.current) Notifications.removeNotificationSubscription(responseListener.current)
+      // Clean up SOS channels
+      try { sosChannelsRef.current.forEach((ch) => ch && ch.unsubscribe && ch.unsubscribe()); } catch {}
     }
   }, [user])
+
+  // Subscribe to SOS messages in all user groups and raise a local notification when received.
+  useEffect(() => {
+    try {
+      // Clean up previous
+      try { sosChannelsRef.current.forEach((ch) => ch && ch.unsubscribe && ch.unsubscribe()); } catch {}
+      sosChannelsRef.current = []
+
+      if (!user || !groups || groups.length === 0) return
+
+      groups.forEach((g) => {
+        try {
+          const channel = supabase
+            .channel(`sos_chat_${g.id}`)
+            .on('postgres_changes', {
+              event: 'INSERT',
+              schema: 'public',
+              table: 'chat_messages',
+              filter: `group_id=eq.${g.id}`,
+            }, (payload: any) => {
+              try {
+                const msg = payload?.new?.message as string
+                const fromUserId = payload?.new?.user_id as string
+                if (!msg || !msg.startsWith('[SOS]')) return
+                if (fromUserId === user.id) return
+                // Fire a local notification
+                scheduleLocalNotification('SOS Alert', `${g.name}: ${msg.replace(/^\[SOS\]\s*/, '')}`, { type: 'sos', groupId: g.id })
+              } catch (e) {
+                console.warn('Error processing SOS notification:', e)
+              }
+            })
+            .subscribe()
+          sosChannelsRef.current.push(channel)
+        } catch (e) {
+          console.warn('Failed to subscribe to SOS for group', g.id, e)
+        }
+      })
+    } catch (e) {
+      console.warn('SOS subscription error:', e)
+    }
+
+    return () => {
+      try { sosChannelsRef.current.forEach((ch) => ch && ch.unsubscribe && ch.unsubscribe()); } catch {}
+      sosChannelsRef.current = []
+    }
+  }, [user, JSON.stringify(groups?.map(g => g.id))])
 
   const loadSettings = async () => {
     try {
@@ -189,20 +222,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
 
   const requestPermissions = async (): Promise<boolean> => {
     try {
-      const settings = await Notifications.requestPermissionsAsync({
-        ios: {
-          allowAlert: true,
-          allowBadge: true,
-          allowSound: true,
-          allowAnnouncements: true,
-          allowCriticalAlerts: true,
-        },
-        android: {
-          allowAlert: true,
-          allowBadge: true,
-          allowSound: true,
-        },
-      })
+  const settings = await Notifications.requestPermissionsAsync()
 
       setNotificationPermission(settings)
 
@@ -212,7 +232,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
           "Enable notifications to receive alerts when friends are nearby or join your group. You can change this in Settings later.",
           [
             { text: "Not Now", style: "cancel" },
-            { text: "Open Settings", onPress: () => Notifications.openSettingsAsync() },
+            { text: "Open Settings", onPress: () => Linking.openSettings() },
           ],
         )
         return false

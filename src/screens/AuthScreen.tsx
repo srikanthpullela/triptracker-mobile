@@ -16,6 +16,8 @@ import {
 import { useAuth } from "@/hooks/useAuth"
 import { Ionicons } from "@expo/vector-icons"
 import { LoadingSpinner } from "@/components/LoadingSpinner"
+import { ErrorBoundary } from "@/components/ErrorBoundary"
+import { DevAlert, safeAsync } from "@/utils/devAlert"
 
 export default function AuthScreen() {
   const [isSignUp, setIsSignUp] = useState(false)
@@ -39,23 +41,73 @@ export default function AuthScreen() {
 
   const handleAuth = async () => {
     if (!email || !password || (isSignUp && !name)) {
+      DevAlert.warning("Missing required fields")
       Alert.alert("Error", "Please fill in all required fields")
       return
     }
 
+    DevAlert.info(`Starting ${isSignUp ? 'sign up' : 'sign in'} process`)
     setLoading(true)
 
-    try {
-      const result = isSignUp ? await signUp(email, password, name, phone) : await signIn(email, password)
-
-      if (result.error) {
-        Alert.alert("Error", result.error)
+    const result = await safeAsync(async () => {
+      // Check network connectivity first
+      try {
+        const controller = new AbortController()
+        const timeoutId = setTimeout(() => controller.abort(), 5000)
+        
+        const response = await fetch('https://www.google.com', { 
+          method: 'HEAD',
+          signal: controller.signal
+        })
+        
+        clearTimeout(timeoutId)
+        
+        if (!response.ok) {
+          throw new Error('Network connectivity test failed')
+        }
+      } catch (networkError: any) {
+        const errorMessage = networkError?.message || 'Unknown network error'
+        throw new Error(`Network connectivity issue: ${errorMessage}. Please check your internet connection.`)
       }
-    } catch (error) {
-      Alert.alert("Error", "An unexpected error occurred")
-    } finally {
-      setLoading(false)
+
+      const authResult = isSignUp 
+        ? await signUp(email, password, name, phone) 
+        : await signIn(email, password)
+
+      if (authResult.error) {
+        // Provide more specific error messages
+        let errorMessage = authResult.error
+        
+        if (authResult.error.includes('Network request failed')) {
+          errorMessage = "Network connection failed. Please check your internet connection and try again."
+        } else if (authResult.error.includes('Invalid login credentials')) {
+          errorMessage = "Invalid email or password. Please check your credentials."
+        } else if (authResult.error.includes('User already registered')) {
+          errorMessage = "This email is already registered. Try signing in instead."
+        } else if (authResult.error.includes('Password should be at least 6 characters')) {
+          errorMessage = "Password must be at least 6 characters long."
+        }
+        
+        throw new Error(errorMessage)
+      }
+
+      DevAlert.success(`${isSignUp ? 'Sign up' : 'Sign in'} successful`)
+      return authResult
+    }, `${isSignUp ? 'Sign Up' : 'Sign In'} Authentication`)
+
+    if (!result) {
+      // Error was already handled by safeAsync
+      Alert.alert(
+        "Authentication Failed", 
+        "Please check your internet connection and try again. If the problem persists, contact support.",
+        [
+          { text: "Retry", onPress: () => handleAuth() },
+          { text: "Cancel" }
+        ]
+      )
     }
+
+    setLoading(false)
   }
 
   if (loading) {

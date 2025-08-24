@@ -1,10 +1,11 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
-import { View, StyleSheet, Dimensions, TouchableOpacity, Text, Alert, Linking, Platform } from "react-native"
+import { View, StyleSheet, Dimensions, TouchableOpacity, Text, Alert, Linking, Platform, Modal, ActivityIndicator, AppState, type AppStateStatus } from "react-native"
 import MapView, { Marker, type Region } from "react-native-maps"
 import { Ionicons } from "@expo/vector-icons"
 import { useLocation } from "@/hooks/useLocation"
+import { useRealtimeLocation } from "@/services/realtimeLocation"
 import { useAuth } from "@/hooks/useAuth"
 import { useNotifications } from "@/hooks/useNotifications"
 import { useGroups } from "@/hooks/useGroups"
@@ -14,6 +15,9 @@ import type { LocationUpdate, GroupMember, User, Group } from "@/types"
 import Animated, { useSharedValue, useAnimatedStyle, withSpring, interpolate } from "react-native-reanimated"
 import { LoadingSpinner } from "@/components/LoadingSpinner"
 import { Toast } from "@/components/Toast"
+import ShareStatusButton from "@/components/ShareStatusButton"
+import { ErrorBoundary } from "@/components/ErrorBoundary"
+import { DevAlert, safeAsync } from "@/utils/devAlert"
 
 const { width, height } = Dimensions.get("window")
 
@@ -27,7 +31,11 @@ interface MainScreenProps {
   onBack?: () => void
 }
 
-export default function MainScreen({ group, onBack }: MainScreenProps) {
+function MainScreenComponent({ group, onBack }: MainScreenProps) {
+  // Add immediate safety checks
+  const [initializationError, setInitializationError] = useState<string | null>(null)
+  
+  // Initialize with safe defaults
   const [groupMembers, setGroupMembers] = useState<GroupMember[]>([])
   const [memberLocations, setMemberLocations] = useState<MemberLocation[]>([])
   const [mapRegion, setMapRegion] = useState<Region>({
@@ -39,27 +47,79 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
   const [showMemberList, setShowMemberList] = useState(false)
   const [autoCenterEnabled, setAutoCenterEnabled] = useState(true)
   const [mapLoading, setMapLoading] = useState(true)
+  const [destination, setDestination] = useState<{ latitude: number; longitude: number; name?: string } | null>(null)
+  const [mapError, setMapError] = useState<string | null>(null)
   const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info"; visible: boolean }>({
     message: "",
     type: "info",
     visible: false,
   })
+  const [infoModalVisible, setInfoModalVisible] = useState(false)
+  const [selectedMember, setSelectedMember] = useState<MemberLocation | null>(null)
+  const [centerLoading, setCenterLoading] = useState(false)
+  const [myLocationLoading, setMyLocationLoading] = useState(false)
+
+  // Immediate validation on mount
+  useEffect(() => {
+    try {
+      console.log("🚀 MainScreen IMMEDIATE VALIDATION")
+      console.log("Group:", group)
+      console.log("OnBack function:", typeof onBack)
+      
+      if (!group) {
+        const error = "CRITICAL: MainScreen rendered without group prop"
+        console.error(error)
+        setInitializationError(error)
+        DevAlert.error(error)
+        return
+      }
+      
+      if (!group.id) {
+        const error = "CRITICAL: Group missing ID"
+        console.error(error)
+        setInitializationError(error)
+        DevAlert.error(error)
+        return
+      }
+      
+      console.log("✅ MainScreen basic validation passed")
+    } catch (error) {
+      const errorMsg = `CRITICAL: MainScreen initialization failed: ${error}`
+      console.error(errorMsg)
+      setInitializationError(errorMsg)
+      DevAlert.error(errorMsg)
+    }
+  }, [])
 
   const { user } = useAuth()
   const { currentLocation, isTracking, startTracking, stopTracking } = useLocation()
+  const { updateUserLocation } = useRealtimeLocation()
   const { sendProximityAlert } = useNotifications()
   const { setActiveGroup } = useGroups()
 
   const mapRef = useRef<MapView>(null)
   const memberListHeight = useSharedValue(0)
   const lastProximityCheck = useRef<{ [key: string]: number }>({})
+  const presenceChannelRef = useRef<any>(null)
+  const [appStatesByUser, setAppStatesByUser] = useState<Record<string, 'active' | 'background'>>({})
 
-  // Debug effect
+  // Enhanced debug effect with error handling
   useEffect(() => {
-    console.log("🚀 MainScreen mounted")
-    console.log("📱 Group:", group)
-    console.log("👤 User:", user)
-    console.log("🔄 MapLoading initial state:", mapLoading)
+    try {
+      console.log("🚀 MainScreen mounted")
+      console.log("📱 Group:", group)
+      console.log("👤 User:", user)
+      console.log("🔄 MapLoading initial state:", mapLoading)
+      
+      if (!group) {
+        DevAlert.warning("MainScreen mounted without a group")
+      }
+      if (!user) {
+        DevAlert.warning("MainScreen mounted without a user")
+      }
+    } catch (error) {
+      DevAlert.error("Error in MainScreen mount effect", error)
+    }
   }, [])
 
   // Track mapLoading state changes
@@ -69,31 +129,147 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
 
   useEffect(() => {
     if (group) {
-      setActiveGroup(group)
-      loadGroupMembers()
-      subscribeToLocationUpdates()
+      try {
+        console.log("🔄 MainScreen: Initializing group:", group.name)
+        // Don't call setActiveGroup here - it's already set by App.tsx
+        loadGroupMembers()
+        subscribeToLocationUpdates()
+  // Presence ping only if sharing is active
+  if (isTracking && currentLocation) {
+          try {
+            updateUserLocation({
+              latitude: currentLocation.coords.latitude,
+              longitude: currentLocation.coords.longitude,
+              speed: currentLocation.coords.speed || 0,
+              heading: currentLocation.coords.heading || 0,
+              accuracy: currentLocation.coords.accuracy || 0,
+              timestamp: new Date(currentLocation.timestamp).toISOString(),
+            } as any)
+          } catch (e) {
+            console.warn('Presence ping failed', e)
+          }
+        }
+      } catch (error) {
+        console.error("Error initializing group:", error)
+        setMapError("Failed to initialize group")
+        showToast("Error loading group data", "error")
+      }
     }
 
     return () => {
-      supabase.removeAllChannels()
+      try {
+        console.log("🧹 MainScreen: Cleaning up subscriptions")
+        supabase.removeAllChannels()
+      } catch (error) {
+        console.error("Error cleaning up channels:", error)
+      }
     }
   }, [group])
 
+  // Presence: broadcast our app state (active/background) and track others'
+  useEffect(() => {
+    if (!group || !user) return
+
+    try {
+      const channel = supabase.channel(`presence_${group.id}`, {
+        config: { presence: { key: user.id } },
+      })
+
+      presenceChannelRef.current = channel
+
+      channel
+        .on('presence', { event: 'sync' }, () => {
+          try {
+            const state = channel.presenceState() as Record<string, Array<any>>
+            const map: Record<string, 'active' | 'background'> = {}
+            Object.entries(state).forEach(([uid, metas]) => {
+              const anyBackground = (metas || []).some((m: any) => m?.app_state === 'background')
+              map[uid] = anyBackground ? 'background' : 'active'
+            })
+            setAppStatesByUser(map)
+          } catch (e) {
+            console.warn('Error syncing presence state', e)
+          }
+        })
+        .subscribe((status: any) => {
+          if (status === 'SUBSCRIBED') {
+            // Track initial state on subscribe
+            const current = AppState.currentState as AppStateStatus
+            const app_state = current === 'active' ? 'active' : 'background'
+            try {
+              channel.track({
+                user_id: user.id,
+                group_id: group.id,
+                app_state,
+                is_tracking: !!isTracking,
+                updated_at: new Date().toISOString(),
+              })
+            } catch (e) {
+              console.warn('Initial presence track failed', e)
+            }
+          }
+        })
+
+      return () => {
+        try {
+          channel.unsubscribe()
+          presenceChannelRef.current = null
+        } catch (e) {
+          console.warn('Error cleaning presence channel', e)
+        }
+      }
+    } catch (e) {
+      console.warn('Error setting up presence channel', e)
+    }
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [group?.id, user?.id])
+
+  // Track AppState changes and update presence metadata
+  useEffect(() => {
+    const handleAppStateChange = (state: AppStateStatus) => {
+      const app_state = state === 'active' ? 'active' : 'background'
+      try {
+        presenceChannelRef.current?.track?.({
+          user_id: user?.id,
+          group_id: group?.id,
+          app_state,
+          is_tracking: !!isTracking,
+          updated_at: new Date().toISOString(),
+        })
+      } catch (e) {
+        // Non-fatal
+      }
+    }
+
+    const sub = AppState.addEventListener('change', handleAppStateChange)
+    // push current state once
+    handleAppStateChange(AppState.currentState as AppStateStatus)
+    return () => {
+      sub.remove()
+    }
+  }, [isTracking, group?.id, user?.id])
+
   // Update map region when user's location is first available
   useEffect(() => {
-    console.log("🎯 Current location:", currentLocation)
-    console.log("🗺️ Current map region:", mapRegion)
-    
-    if (currentLocation && mapRegion.latitude === 37.78825) {
-      // Only update if still on default San Francisco coordinates
-      const newRegion = {
-        latitude: currentLocation.coords.latitude,
-        longitude: currentLocation.coords.longitude,
-        latitudeDelta: 0.01,
-        longitudeDelta: 0.01,
+    try {
+      console.log("🎯 Current location:", currentLocation)
+      console.log("🗺️ Current map region:", mapRegion)
+      
+      if (currentLocation && mapRegion.latitude === 37.78825) {
+        // Only update if still on default San Francisco coordinates
+        const newRegion = {
+          latitude: currentLocation.coords.latitude,
+          longitude: currentLocation.coords.longitude,
+          latitudeDelta: 0.01,
+          longitudeDelta: 0.01,
+        }
+        console.log("📍 Updating map region to user location:", newRegion)
+        setMapRegion(newRegion)
+        setMapError(null) // Clear any previous map errors
       }
-      console.log("📍 Updating map region to user location:", newRegion)
-      setMapRegion(newRegion)
+    } catch (error) {
+      console.error("Error updating map region:", error)
+      setMapError("Failed to update map location")
     }
   }, [currentLocation])
 
@@ -108,9 +284,13 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
   }, [memberLocations, currentLocation])
 
   const loadGroupMembers = async () => {
-    if (!group) return
+    if (!group) {
+      DevAlert.warning("Attempted to load group members without a group")
+      return
+    }
 
-    try {
+    const result = await safeAsync(async () => {
+      console.log("🔄 Loading group members for group:", group.id)
       const { data, error } = await supabase
         .from("group_members")
         .select(`
@@ -119,39 +299,90 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         `)
         .eq("group_id", group.id)
 
-      if (error) throw error
-      setGroupMembers(data || [])
-    } catch (error) {
-      console.error("Error loading group members:", error)
+      if (error) {
+        throw new Error(`Supabase error: ${error.message}`)
+      }
+      
+      if (!data) {
+        throw new Error("No data returned from group_members query")
+      }
+
+      console.log("✅ Group members loaded:", data.length)
+      setGroupMembers(data)
+      setMapError(null) // Clear any previous errors
+      return data
+    }, "Loading group members")
+
+    if (!result) {
+      setMapError("Failed to load group data")
+      showToast("Failed to load group members", "error")
     }
   }
 
   const subscribeToLocationUpdates = () => {
     if (!group) return
 
-    const channel = supabase
-      .channel(`location_updates_${group.id}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "INSERT",
-          schema: "public",
-          table: "location_updates",
-          filter: `group_id=eq.${group.id}`,
-        },
-        (payload) => {
-          handleLocationUpdate(payload.new as LocationUpdate)
-        },
-      )
-      .subscribe()
+    try {
+      console.log("🔄 Subscribing to location updates for group:", group.id)
+      const channel = supabase
+        .channel(`location_updates_${group.id}`)
+        .on(
+          "postgres_changes",
+          {
+            event: "INSERT",
+            schema: "public",
+            table: "location_updates",
+            filter: `group_id=eq.${group.id}`,
+          },
+          (payload) => {
+            try {
+              handleLocationUpdate(payload.new as LocationUpdate)
+            } catch (error) {
+              console.error("Error handling location update:", error)
+            }
+          },
+        )
+        .on(
+          "postgres_changes",
+          {
+            event: "INSERT",
+            schema: "public",
+            table: "chat_messages",
+            filter: `group_id=eq.${group.id}`,
+          },
+      (payload) => {
+            try {
+              const msg = (payload.new as any)?.message as string
+              const fromUserId = (payload.new as any)?.user_id as string
+        if (fromUserId && user && fromUserId === user.id) return
+              if (typeof msg === 'string' && msg.startsWith('[SOS]')) {
+                const from = memberLocations.find(m => m.user_id === fromUserId)?.user?.name || 'A member'
+                showToast(`${from} sent an SOS alert`, 'error')
+              }
+            } catch (e) {
+              console.warn('Error processing chat message for SOS:', e)
+            }
+          }
+        )
+        .subscribe((status) => {
+          console.log("📡 Location subscription status:", status)
+          if (status === 'SUBSCRIBED') {
+            console.log("✅ Successfully subscribed to location updates")
+          }
+        })
 
-    loadMemberLocations()
+      loadMemberLocations()
+    } catch (error) {
+      console.error("Error setting up location subscription:", error)
+      showToast("Failed to connect to real-time updates", "error")
+    }
   }
 
   const loadMemberLocations = async () => {
     if (!group) return
 
     try {
+      console.log("🔄 Loading member locations for group:", group.id)
       const { data, error } = await supabase
         .from("location_updates")
         .select(`
@@ -161,13 +392,16 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         .eq("group_id", group.id)
         .order("timestamp", { ascending: false })
 
-      if (error) throw error
+      if (error) {
+        console.error("Supabase error loading locations:", error)
+        throw error
+      }
 
       const latestLocations: MemberLocation[] = []
       const userLocationMap = new Map<string, MemberLocation>()
 
       data?.forEach((location) => {
-        if (!userLocationMap.has(location.user_id)) {
+        if (!userLocationMap.has(location.user_id) && location.user) {
           userLocationMap.set(location.user_id, {
             ...location,
             user: location.user,
@@ -175,9 +409,15 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         }
       })
 
-      setMemberLocations(Array.from(userLocationMap.values()))
+      userLocationMap.forEach((location) => {
+        latestLocations.push(location)
+      })
+
+      console.log("✅ Member locations loaded:", latestLocations.length)
+      setMemberLocations(latestLocations)
     } catch (error) {
       console.error("Error loading member locations:", error)
+      showToast("Failed to load member locations", "error")
     }
   }
 
@@ -198,6 +438,7 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
   }
 
   const centerMapOnMembers = () => {
+  setCenterLoading(true)
     const allLocations = memberLocations.map((loc) => ({
       latitude: loc.latitude,
       longitude: loc.longitude,
@@ -217,10 +458,26 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         latitudeDelta: 0.01,
         longitudeDelta: 0.01,
       }
-
       mapRef.current?.animateToRegion(region, 1000)
       setMapRegion(region)
+      setTimeout(() => setCenterLoading(false), 1000)
+      return
     }
+    setCenterLoading(false)
+  }
+
+  const centerOnMyLocation = () => {
+    if (!currentLocation) return
+    setMyLocationLoading(true)
+    const region: Region = {
+      latitude: currentLocation.coords.latitude,
+      longitude: currentLocation.coords.longitude,
+      latitudeDelta: 0.005,
+      longitudeDelta: 0.005,
+    }
+    mapRef.current?.animateToRegion(region, 1000)
+    setMapRegion(region)
+    setTimeout(() => setMyLocationLoading(false), 1000)
   }
 
   const checkProximityAlerts = () => {
@@ -251,21 +508,34 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
 
   const handleStartTracking = async () => {
     if (!group) {
+      DevAlert.warning("Attempted to start tracking without a group")
       showToast("No active group selected", "error")
       return
     }
 
-    const success = await startTracking(group.id)
-    if (success) {
+    const result = await safeAsync(async () => {
+      const success = await startTracking(group.id)
+      if (!success) {
+        throw new Error("Failed to start location tracking")
+      }
       showToast("Location sharing started!", "success")
-    } else {
+      return success
+    }, "Starting location tracking")
+
+    if (!result) {
       showToast("Failed to start location sharing", "error")
     }
   }
 
   const handleStopTracking = async () => {
-    await stopTracking()
-    showToast("Location sharing stopped", "info")
+    const result = await safeAsync(async () => {
+      await stopTracking()
+      showToast("Location sharing stopped", "info")
+    }, "Stopping location tracking")
+
+    if (!result) {
+      showToast("Failed to stop location sharing", "error")
+    }
   }
 
   const handleMarkerPress = (memberLocation: MemberLocation) => {
@@ -285,27 +555,81 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         { text: "Cancel", style: "cancel" },
         {
           text: "Get Directions",
-          onPress: () => openDirections(memberLocation.latitude, memberLocation.longitude),
+          onPress: () => openDirectionsChoice(memberLocation.latitude, memberLocation.longitude, memberLocation.user.name),
         },
       ],
     )
   }
 
-  const openDirections = (latitude: number, longitude: number) => {
-    const scheme = Platform.select({
-      ios: "maps:0,0?q=",
-      android: "geo:0,0?q=",
-    })
-    const latLng = `${latitude},${longitude}`
-    const label = "Group Member"
-    const url = Platform.select({
-      ios: `${scheme}${label}@${latLng}`,
-      android: `${scheme}${latLng}(${label})`,
-    })
+  const handleMemberInfo = (memberLocation: MemberLocation) => {
+    setSelectedMember(memberLocation)
+    setInfoModalVisible(true)
+  }
 
-    if (url) {
-      Linking.openURL(url)
+  const handleMemberNavigate = (memberLocation: MemberLocation) => {
+    openDirectionsChoice(memberLocation.latitude, memberLocation.longitude, memberLocation.user.name)
+  }
+
+  const handleSendSOS = () => {
+    if (!group || !user) return
+    Alert.alert(
+      'Send SOS',
+      'This will alert all group members that you need help.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Send',
+          style: 'destructive',
+          onPress: async () => {
+            try {
+              const message = `[SOS] ${user.name} needs help!`
+              const { error } = await supabase.from('chat_messages').insert({
+                group_id: group.id,
+                user_id: user.id,
+                message,
+              })
+              if (error) throw error
+              showToast('SOS sent', 'success')
+            } catch (e) {
+              console.error('Error sending SOS:', e)
+              showToast('Failed to send SOS', 'error')
+            }
+          }
+        }
+      ]
+    )
+  }
+
+  const openInAppleMaps = (latitude: number, longitude: number, label = 'Destination') => {
+    const url = Platform.select({
+      ios: `http://maps.apple.com/?ll=${latitude},${longitude}&q=${encodeURIComponent(label)}`,
+      android: `geo:${latitude},${longitude}?q=${latitude},${longitude}(${encodeURIComponent(label)})`,
+    })
+    if (url) Linking.openURL(url)
+  }
+
+  const openInGoogleMaps = async (latitude: number, longitude: number, label = 'Destination') => {
+    if (Platform.OS === 'ios') {
+      const url = `comgooglemaps://?q=${latitude},${longitude}&center=${latitude},${longitude}&q=${encodeURIComponent(label)}&zoom=14`;
+      const can = await Linking.canOpenURL('comgooglemaps://')
+      if (can) return Linking.openURL(url)
+      return openInAppleMaps(latitude, longitude, label)
+    } else {
+      const url = `google.navigation:q=${latitude},${longitude}`
+      return Linking.openURL(url)
     }
+  }
+
+  const openDirectionsChoice = (latitude: number, longitude: number, label = 'Destination') => {
+    const buttons: any[] = []
+    if (Platform.OS === 'ios') {
+      buttons.push({ text: 'Apple Maps', onPress: () => openInAppleMaps(latitude, longitude, label) })
+      buttons.push({ text: 'Google Maps', onPress: () => openInGoogleMaps(latitude, longitude, label) })
+    } else {
+      buttons.push({ text: 'Google Maps', onPress: () => openInGoogleMaps(latitude, longitude, label) })
+    }
+    buttons.push({ text: 'Cancel', style: 'cancel' })
+    Alert.alert('Open Directions', 'Choose maps app', buttons)
   }
 
   const toggleMemberList = () => {
@@ -331,24 +655,73 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
   }
 
   const handleMapReady = () => {
-    console.log("🗺️ Map is ready!")
-    console.log("📱 Setting mapLoading to false")
-    setMapLoading(false)
+    try {
+      console.log("🗺️ Map is ready!")
+      console.log("📱 Setting mapLoading to false")
+      setMapLoading(false)
+      setMapError(null)
+      DevAlert.success("Map loaded successfully")
+    } catch (error) {
+      DevAlert.error("Error on map ready", error)
+      setMapError("Map initialization failed")
+    }
   }
 
   const handleRegionChange = (region: Region) => {
-    console.log("📍 Map region changed:", region)
-    setMapRegion(region)
+    try {
+      console.log("📍 Map region changed:", region)
+      setMapRegion(region)
+    } catch (error) {
+      DevAlert.error("Error handling region change", error)
+    }
   }
 
   const showToast = (message: string, type: "success" | "error" | "info" = "info") => {
     setToast({ message, type, visible: true })
   }
 
+  const handleSetDestination = (coordinate: { latitude: number; longitude: number }) => {
+    setDestination({
+      latitude: coordinate.latitude,
+      longitude: coordinate.longitude,
+      name: "Selected Destination"
+    })
+    showToast("Destination set! Long press to change or clear.", "success")
+  }
+
+  const handleClearDestination = () => {
+    setDestination(null)
+    showToast("Destination cleared", "info")
+  }
+
   const memberListStyle = useAnimatedStyle(() => ({
     height: memberListHeight.value,
     opacity: interpolate(memberListHeight.value, [0, 200], [0, 1]),
   }))
+
+  // Early return if initialization failed
+  if (initializationError) {
+    return (
+      <View style={[styles.container, { justifyContent: 'center', alignItems: 'center', padding: 20 }]}>
+        <View style={{ backgroundColor: '#ef4444', padding: 20, borderRadius: 10, margin: 20 }}>
+          <Text style={{ color: '#ffffff', fontSize: 18, fontWeight: 'bold', textAlign: 'center', marginBottom: 10 }}>
+            ❌ Initialization Error
+          </Text>
+          <Text style={{ color: '#ffffff', fontSize: 14, textAlign: 'center', marginBottom: 20 }}>
+            {initializationError}
+          </Text>
+          <TouchableOpacity 
+            style={{ backgroundColor: '#ffffff', padding: 10, borderRadius: 5 }}
+            onPress={() => onBack?.()}
+          >
+            <Text style={{ color: '#ef4444', fontWeight: 'bold', textAlign: 'center' }}>
+              Go Back
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+    )
+  }
 
   return (
     <View style={styles.container}>
@@ -368,45 +741,131 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         <Text style={styles.debugText}>
           🔄 Map Loading: {mapLoading ? 'TRUE' : 'FALSE'}
         </Text>
+        {mapError && (
+          <Text style={[styles.debugText, { color: '#ef4444' }]}>
+            ❌ Map Error: {mapError}
+          </Text>
+        )}
       </View>
 
-      <MapView
-        ref={mapRef}
-        style={styles.map}
-        region={mapRegion}
-        showsUserLocation={true}
-        showsMyLocationButton={false}
-        followsUserLocation={false}
-        mapType="standard"
-        onMapReady={handleMapReady}
-        onRegionChangeComplete={handleRegionChange}
-        loadingEnabled={true}
-        loadingIndicatorColor="#007AFF"
-        loadingBackgroundColor="#f0f0f0"
+      {/* Only render map if we have a valid group */}
+      {group && group.id ? (
+        <MapView
+          ref={mapRef}
+          style={styles.map}
+          region={mapRegion}
+          showsUserLocation={true}
+          showsMyLocationButton={false}
+          followsUserLocation={false}
+          mapType="standard"
+          loadingEnabled={true}
+          loadingIndicatorColor="#3b82f6"
+          loadingBackgroundColor="#1a1a1a"
+          onMapReady={() => {
+            try {
+              console.log("✅ Map ready for group:", group.name)
+              setMapLoading(false)
+              setMapError(null)
+              DevAlert.success("Map loaded successfully")
+              // Presence ping on map ready (only when sharing)
+              if (isTracking && currentLocation) {
+                try {
+                  updateUserLocation({
+                    latitude: currentLocation.coords.latitude,
+                    longitude: currentLocation.coords.longitude,
+                    speed: currentLocation.coords.speed || 0,
+                    heading: currentLocation.coords.heading || 0,
+                    accuracy: currentLocation.coords.accuracy || 0,
+                    timestamp: new Date(currentLocation.timestamp).toISOString(),
+                  } as any)
+                } catch (e) {
+                  console.warn('Presence ping on map ready failed', e)
+                }
+              }
+            } catch (error) {
+              console.error("Error on map ready:", error)
+              setMapError("Map initialization failed")
+              DevAlert.error("Map initialization failed", error)
+            }
+          }}
+        onRegionChangeComplete={(region) => {
+          try {
+            handleRegionChange(region)
+          } catch (error) {
+            console.error("Error on region change:", error)
+          }
+        }}
+        onLongPress={(event) => {
+          try {
+            if (destination) {
+              Alert.alert(
+                "Destination",
+                "Do you want to set a new destination or clear the current one?",
+                [
+                  { text: "Cancel", style: "cancel" },
+                  { text: "Clear", onPress: handleClearDestination },
+                  { text: "Set New", onPress: () => handleSetDestination(event.nativeEvent.coordinate) }
+                ]
+              )
+            } else {
+              handleSetDestination(event.nativeEvent.coordinate)
+            }
+          } catch (error) {
+            console.error("Error handling map long press:", error)
+          }
+        }}
       >
-        {memberLocations.map((memberLocation) => (
+        {/* Destination marker */}
+        {destination && (
           <Marker
-            key={memberLocation.user_id}
-            coordinate={{
-              latitude: memberLocation.latitude,
-              longitude: memberLocation.longitude,
-            }}
-            title={memberLocation.user.name}
-            description={`Speed: ${formatSpeed(memberLocation.speed)}`}
+            coordinate={destination}
+            title="Destination"
+            description="Trip destination"
           >
-            <View style={styles.markerContainer}>
-              <View style={[styles.marker, { backgroundColor: getMarkerColor(memberLocation.user_id) }]}>
-                <Text style={styles.markerText}>{memberLocation.user.name.charAt(0).toUpperCase()}</Text>
-              </View>
-              {memberLocation.speed > 1 && (
-                <View style={styles.speedIndicator}>
-                  <Ionicons name="speedometer" size={12} color="#ffffff" />
-                </View>
-              )}
+            <View style={styles.destinationMarker}>
+              <Ionicons name="flag" size={24} color="#ffffff" />
             </View>
           </Marker>
-        ))}
+        )}
+
+        {/* Member location markers */}
+        {memberLocations && memberLocations.length > 0 && memberLocations.map((memberLocation) => {
+          if (!memberLocation || !memberLocation.user || !memberLocation.latitude || !memberLocation.longitude) {
+            return null
+          }
+          
+          return (
+            <Marker
+              key={memberLocation.user_id}
+              coordinate={{
+                latitude: memberLocation.latitude,
+                longitude: memberLocation.longitude,
+              }}
+              title={memberLocation.user.name}
+              description={`Speed: ${formatSpeed(memberLocation.speed)}`}
+            >
+              <View style={styles.markerContainer}>
+                <View style={[
+                  styles.marker,
+                  { backgroundColor: appStatesByUser[memberLocation.user_id] === 'background' ? '#f59e0b' : getMarkerColor(memberLocation.user_id) },
+                ]}>
+                  <Text style={styles.markerText}>{memberLocation.user.name.charAt(0).toUpperCase()}</Text>
+                </View>
+                {memberLocation.speed > 1 && (
+                  <View style={styles.speedIndicator}>
+                    <Ionicons name="speedometer" size={12} color="#ffffff" />
+                  </View>
+                )}
+              </View>
+            </Marker>
+          )
+        })}
       </MapView>
+      ) : (
+        <View style={[styles.map, { backgroundColor: '#1a1a1a', justifyContent: 'center', alignItems: 'center' }]}>
+          <Text style={{ color: '#ffffff', fontSize: 16 }}>Loading map...</Text>
+        </View>
+      )}
 
       <View style={styles.groupHeader}>
         <TouchableOpacity style={styles.backButton} onPress={handleBackToGroups}>
@@ -429,15 +888,37 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
           </Text>
         </TouchableOpacity>
 
-        <TouchableOpacity style={styles.controlButton} onPress={centerMapOnMembers}>
-          <Ionicons name="locate" size={20} color="#3b82f6" />
-          <Text style={styles.controlButtonText}>Center Map</Text>
+        <TouchableOpacity style={styles.controlButton} onPress={centerOnMyLocation} disabled={myLocationLoading}>
+          {myLocationLoading ? (
+            <ActivityIndicator size="small" color="#3b82f6" />
+          ) : (
+            <Ionicons name="locate" size={20} color="#3b82f6" />
+          )}
+          <Text style={styles.controlButtonText}>My Location</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity style={styles.controlButton} onPress={centerMapOnMembers} disabled={centerLoading}>
+          {centerLoading ? (
+            <ActivityIndicator size="small" color="#3b82f6" />
+          ) : (
+            <Ionicons name="people" size={20} color="#3b82f6" />
+          )}
+          <Text style={styles.controlButtonText}>Group View</Text>
         </TouchableOpacity>
 
         <TouchableOpacity style={styles.controlButton} onPress={toggleMemberList}>
           <Ionicons name="people" size={20} color="#3b82f6" />
           <Text style={styles.controlButtonText}>Members ({memberLocations.length})</Text>
         </TouchableOpacity>
+
+        {user && group && (
+          <ShareStatusButton
+            group={group}
+            groupMembers={groupMembers}
+            memberLocations={memberLocations}
+            currentUser={user}
+          />
+        )}
       </View>
 
       <Animated.View style={[styles.memberList, memberListStyle]}>
@@ -459,22 +940,30 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
             : 0
 
           return (
-            <TouchableOpacity
-              key={memberLocation.user_id}
-              style={styles.memberItem}
-              onPress={() => handleMarkerPress(memberLocation)}
-            >
-              <View style={[styles.memberAvatar, { backgroundColor: getMarkerColor(memberLocation.user_id) }]}>
-                <Text style={styles.memberAvatarText}>{memberLocation.user.name.charAt(0).toUpperCase()}</Text>
-              </View>
+            <View key={memberLocation.user_id} style={styles.memberItem}>
+              <TouchableOpacity onPress={() => handleMarkerPress(memberLocation)}>
+                <View style={[
+                  styles.memberAvatar,
+                  { backgroundColor: appStatesByUser[memberLocation.user_id] === 'background' ? '#f59e0b' : getMarkerColor(memberLocation.user_id) },
+                ]}>
+                  <Text style={styles.memberAvatarText}>{memberLocation.user.name.charAt(0).toUpperCase()}</Text>
+                </View>
+              </TouchableOpacity>
               <View style={styles.memberInfo}>
                 <Text style={styles.memberName}>{memberLocation.user.name}</Text>
                 <Text style={styles.memberDetails}>
                   {formatDistance(distance)} • {formatSpeed(memberLocation.speed)}
                 </Text>
               </View>
-              <Ionicons name="chevron-forward" size={20} color="#6b7280" />
-            </TouchableOpacity>
+              <View style={styles.memberActionsRow}>
+                <TouchableOpacity style={styles.memberActionBtn} onPress={() => handleMemberInfo(memberLocation)}>
+                  <Ionicons name="information-circle-outline" size={22} color="#60a5fa" />
+                </TouchableOpacity>
+                <TouchableOpacity style={styles.memberActionBtn} onPress={() => handleMemberNavigate(memberLocation)}>
+                  <Ionicons name="navigate-outline" size={22} color="#10b981" />
+                </TouchableOpacity>
+              </View>
+            </View>
           )
         })}
       </Animated.View>
@@ -494,6 +983,10 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
           <View style={[styles.statusDot, { backgroundColor: isTracking ? "#10b981" : "#ef4444" }]} />
           <Text style={styles.statusText}>{isTracking ? "Sharing" : "Not Sharing"}</Text>
         </View>
+        <View style={styles.statusItem}>
+          <View style={[styles.statusDot, { backgroundColor: '#f59e0b' }]} />
+          <Text style={styles.statusText}>Minimized</Text>
+        </View>
       </View>
 
       <Toast
@@ -502,6 +995,54 @@ export default function MainScreen({ group, onBack }: MainScreenProps) {
         visible={toast.visible}
         onHide={() => setToast({ ...toast, visible: false })}
       />
+
+      {/* SOS Floating Button */}
+      {group && (
+        <View style={styles.sosContainer}>
+          <TouchableOpacity style={styles.sosButton} onPress={handleSendSOS}>
+            <Ionicons name="alert-circle" size={24} color="#ffffff" />
+            <Text style={styles.sosText}>SOS</Text>
+          </TouchableOpacity>
+        </View>
+      )}
+
+      {/* Member Info Modal */}
+      <Modal visible={infoModalVisible} transparent animationType="fade" onRequestClose={() => setInfoModalVisible(false)}>
+        <View style={styles.modalOverlay}>
+          <View style={[styles.modalCard, { paddingBottom: 12 }]}>
+            <View style={styles.memberInfoHeader}>
+              <Text style={styles.memberListTitle}>Member Info</Text>
+              <TouchableOpacity onPress={() => setInfoModalVisible(false)}>
+                <Ionicons name="close" size={24} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+            {selectedMember && (
+              <View style={{ gap: 8 }}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                  <View style={[styles.memberAvatar, { backgroundColor: getMarkerColor(selectedMember.user_id) }]}>
+                    <Text style={styles.memberAvatarText}>{selectedMember.user.name.charAt(0).toUpperCase()}</Text>
+                  </View>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.memberName}>{selectedMember.user.name}</Text>
+                    <Text style={styles.memberDetails}>Last update: {new Date(selectedMember.timestamp).toLocaleTimeString()}</Text>
+                  </View>
+                </View>
+                <Text style={styles.memberDetails}>Lat: {selectedMember.latitude.toFixed(6)}</Text>
+                <Text style={styles.memberDetails}>Lng: {selectedMember.longitude.toFixed(6)}</Text>
+                <Text style={styles.memberDetails}>Speed: {formatSpeed(selectedMember.speed)}</Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                  <TouchableOpacity style={[styles.controlButton, { flex: 1 }]} onPress={() => {
+                    setInfoModalVisible(false); handleMemberNavigate(selectedMember)
+                  }}>
+                    <Ionicons name="navigate-outline" size={20} color="#10b981" />
+                    <Text style={styles.controlButtonText}>Navigate</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            )}
+          </View>
+        </View>
+      </Modal>
     </View>
   )
 }
@@ -510,6 +1051,15 @@ const getMarkerColor = (userId: string): string => {
   const colors = ["#3b82f6", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4"]
   const hash = userId.split("").reduce((acc, char) => acc + char.charCodeAt(0), 0)
   return colors[hash % colors.length]
+}
+
+// Wrap MainScreen with ErrorBoundary
+export default function MainScreen(props: MainScreenProps) {
+  return (
+    <ErrorBoundary>
+      <MainScreenComponent {...props} />
+    </ErrorBoundary>
+  )
 }
 
 const styles = StyleSheet.create({
@@ -594,11 +1144,13 @@ const styles = StyleSheet.create({
     left: 16,
     right: 16,
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     gap: 8,
   },
   controlButton: {
     flex: 1,
+    minWidth: "48%",
     backgroundColor: "#2d2d2d",
     borderRadius: 12,
     paddingVertical: 12,
@@ -674,6 +1226,15 @@ const styles = StyleSheet.create({
     color: "#6b7280",
     fontSize: 12,
   },
+  memberActionsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  memberActionBtn: {
+    padding: 6,
+    backgroundColor: '#404040',
+    borderRadius: 8,
+  },
   statusBar: {
     position: "absolute",
     top: 130,
@@ -732,5 +1293,97 @@ const styles = StyleSheet.create({
     fontSize: 14,
     marginBottom: 8,
     fontFamily: "monospace",
+  },
+  destinationMarker: {
+    backgroundColor: "#ef4444",
+    borderRadius: 20,
+    width: 40,
+    height: 40,
+    justifyContent: "center",
+    alignItems: "center",
+    borderWidth: 3,
+    borderColor: "#ffffff",
+    shadowColor: "#000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  sosContainer: {
+    position: 'absolute',
+    right: 16,
+    bottom: 48,
+  },
+  sosButton: {
+    backgroundColor: '#ef4444',
+    borderRadius: 24,
+    paddingVertical: 10,
+    paddingHorizontal: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 5,
+  },
+  sosText: {
+    color: '#fff',
+    fontWeight: '700',
+  },
+  modalCard: {
+    backgroundColor: '#2d2d2d',
+    borderRadius: 12,
+    width: '90%',
+    padding: 16,
+  },
+  memberInfoHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 8,
+  },
+  errorContainer: {
+    flex: 1,
+    justifyContent: "center",
+    alignItems: "center",
+    backgroundColor: "#1a1a1a",
+    padding: 20,
+  },
+  errorTitle: {
+    fontSize: 24,
+    fontWeight: "bold",
+    color: "#ef4444",
+    marginTop: 16,
+    marginBottom: 8,
+    textAlign: "center",
+  },
+  errorMessage: {
+    fontSize: 16,
+    color: "#6b7280",
+    textAlign: "center",
+    marginBottom: 24,
+    lineHeight: 24,
+  },
+  retryButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: "#3b82f6",
+    paddingHorizontal: 24,
+    paddingVertical: 12,
+    borderRadius: 8,
+    gap: 8,
+  },
+  retryButtonText: {
+    color: "#ffffff",
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  modalOverlay: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.5)',
+    justifyContent: 'center',
+    alignItems: 'center',
   },
 })

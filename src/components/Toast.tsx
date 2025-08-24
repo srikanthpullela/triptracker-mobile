@@ -1,7 +1,7 @@
 "use client"
 
 import React, { useEffect } from "react"
-import { Text, StyleSheet, Animated } from "react-native"
+import { Text, StyleSheet, Animated, PanResponder, Dimensions } from "react-native"
 import { Ionicons } from "@expo/vector-icons"
 
 interface ToastProps {
@@ -14,9 +14,14 @@ interface ToastProps {
 export const Toast: React.FC<ToastProps> = ({ message, type, visible, onHide }) => {
   const translateY = React.useRef(new Animated.Value(-100)).current
   const opacity = React.useRef(new Animated.Value(0)).current
+  const pan = React.useRef(new Animated.ValueXY({ x: 0, y: 0 })).current
+  const timerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const { width } = Dimensions.get('window')
 
   useEffect(() => {
     if (visible) {
+      // reset swipe offset when showing
+      pan.setValue({ x: 0, y: 0 })
       Animated.parallel([
         Animated.timing(translateY, {
           toValue: 0,
@@ -30,7 +35,7 @@ export const Toast: React.FC<ToastProps> = ({ message, type, visible, onHide }) 
         }),
       ]).start()
 
-      const timer = setTimeout(() => {
+      timerRef.current = setTimeout(() => {
         Animated.parallel([
           Animated.timing(translateY, {
             toValue: -100,
@@ -45,9 +50,58 @@ export const Toast: React.FC<ToastProps> = ({ message, type, visible, onHide }) 
         ]).start(() => onHide())
       }, 3000)
 
-      return () => clearTimeout(timer)
+      return () => {
+        if (timerRef.current) clearTimeout(timerRef.current)
+      }
     }
   }, [visible, translateY, opacity, onHide])
+
+  // Pan responder for swipe-to-dismiss (left, right, or up)
+  const panResponder = React.useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_evt, gesture) => {
+        // start capturing when user intends to swipe
+        return Math.abs(gesture.dx) > 5 || Math.abs(gesture.dy) > 5
+      },
+      onPanResponderGrant: () => {
+        if (timerRef.current) {
+          clearTimeout(timerRef.current)
+          timerRef.current = null
+        }
+      },
+      onPanResponderMove: Animated.event(
+        [
+          null,
+          { dx: pan.x, dy: pan.y },
+        ],
+        { useNativeDriver: false }
+      ),
+      onPanResponderRelease: (_evt, gesture) => {
+        const dismissByX = Math.abs(gesture.dx) > 80 || Math.abs(gesture.vx) > 0.7
+        const dismissByY = gesture.dy < -50 || gesture.vy < -0.7 // swipe up
+
+        if (dismissByX || dismissByY) {
+          const targetX = dismissByX ? (gesture.dx > 0 ? width : -width) : 0
+          const targetY = dismissByY ? -120 : 0
+          Animated.parallel([
+            Animated.timing(pan.x, { toValue: targetX, duration: 220, useNativeDriver: true }),
+            Animated.timing(pan.y, { toValue: targetY, duration: 220, useNativeDriver: true }),
+            Animated.timing(opacity, { toValue: 0, duration: 200, useNativeDriver: true }),
+          ]).start(() => {
+            pan.setValue({ x: 0, y: 0 })
+            onHide()
+          })
+        } else {
+          // restore position
+          Animated.spring(pan, { toValue: { x: 0, y: 0 }, useNativeDriver: true, bounciness: 0 }).start()
+          // restart auto-hide timer
+          if (!timerRef.current) {
+            timerRef.current = setTimeout(() => onHide(), 2000)
+          }
+        }
+      },
+    })
+  ).current
 
   if (!visible) return null
 
@@ -78,11 +132,15 @@ export const Toast: React.FC<ToastProps> = ({ message, type, visible, onHide }) 
       style={[
         styles.container,
         {
-          transform: [{ translateY }],
+          transform: [
+            { translateX: pan.x },
+            { translateY: Animated.add(translateY, pan.y) },
+          ],
           opacity,
           backgroundColor: getColor(),
         },
       ]}
+      {...panResponder.panHandlers}
     >
       <Ionicons name={getIcon()} size={20} color="#ffffff" />
       <Text style={styles.message}>{message}</Text>
@@ -93,7 +151,7 @@ export const Toast: React.FC<ToastProps> = ({ message, type, visible, onHide }) 
 const styles = StyleSheet.create({
   container: {
     position: "absolute",
-    top: 50,
+    top: 170,
     left: 20,
     right: 20,
     flexDirection: "row",

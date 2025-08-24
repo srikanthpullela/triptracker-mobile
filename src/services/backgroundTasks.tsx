@@ -64,12 +64,13 @@ TaskManager.defineTask(PROXIMITY_CHECK_TASK, async () => {
 const processBackgroundLocation = async (location: Location.LocationObject) => {
   try {
     // Get current user and active group
-    const [userResult, activeGroupId] = await Promise.all([
+    const [userResult, activeGroupId, isTracking] = await Promise.all([
       supabase.auth.getUser(),
       AsyncStorage.getItem("active_group_id"),
+      AsyncStorage.getItem("is_tracking"),
     ])
 
-    if (!userResult.data.user || !activeGroupId) {
+    if (!userResult.data.user || !activeGroupId || isTracking !== "true") {
       console.log("No user or active group for background location")
       return
     }
@@ -253,9 +254,7 @@ const checkBatteryOptimization = async () => {
         body: "For best location sharing, disable battery optimization for TripTracker in your device settings",
         data: { type: "battery_optimization" },
       },
-      trigger: {
-        seconds: 5,
-      },
+      trigger: null,
     })
 
     await AsyncStorage.setItem("last_battery_check", now.toString())

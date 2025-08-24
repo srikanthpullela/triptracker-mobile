@@ -3,7 +3,6 @@
 import type React from "react"
 import { createContext, useContext, useEffect, useState, useRef } from "react"
 import * as Location from "expo-location"
-import * as TaskManager from "expo-task-manager"
 import { Alert, AppState, type AppStateStatus } from "react-native"
 import { supabase } from "./supabase"
 import { useAuth } from "./auth"
@@ -20,13 +19,14 @@ const generateUUID = () => {
   });
 }
 
-const LOCATION_TASK_NAME = "background-location-task"
 const LOCATION_STORAGE_KEY = "cached_locations"
 
 interface LocationContextType {
   currentLocation: Location.LocationObject | null
   isTracking: boolean
   isBackgroundEnabled: boolean
+  isStarting: boolean
+  isStopping: boolean
   locationPermission: Location.LocationPermissionResponse | null
   backgroundPermission: Location.LocationPermissionResponse | null
   startTracking: (groupId: string) => Promise<boolean>
@@ -36,6 +36,7 @@ interface LocationContextType {
   updateLocationSettings: (settings: LocationSettings) => void
   getLastKnownLocations: () => Promise<LocationUpdate[]>
   clearLocationCache: () => Promise<void>
+  getCurrentPosition: () => Promise<Location.LocationObject | null>
 }
 
 interface LocationSettings {
@@ -54,30 +55,6 @@ const defaultSettings: LocationSettings = {
 
 const LocationContext = createContext<LocationContextType | undefined>(undefined)
 
-// Background task definition
-TaskManager.defineTask(LOCATION_TASK_NAME, async ({ data, error }) => {
-  if (error) {
-    console.error("Background location task error:", error)
-    return
-  }
-
-  if (data) {
-    const { locations } = data as { locations: Location.LocationObject[] }
-    const location = locations[0]
-
-    if (location) {
-      try {
-        // Cache location locally first
-        await cacheLocationUpdate(location)
-
-        // Try to sync with server
-        await syncLocationToServer(location)
-      } catch (error) {
-        console.error("Error processing background location:", error)
-      }
-    }
-  }
-})
 
 // Helper functions
 const cacheLocationUpdate = async (location: Location.LocationObject) => {
@@ -139,6 +116,8 @@ const syncLocationToServer = async (location: Location.LocationObject) => {
 export function LocationProvider({ children }: { children: React.ReactNode }) {
   const [currentLocation, setCurrentLocation] = useState<Location.LocationObject | null>(null)
   const [isTracking, setIsTracking] = useState(false)
+  const [isStarting, setIsStarting] = useState(false)
+  const [isStopping, setIsStopping] = useState(false)
   const [isBackgroundEnabled, setIsBackgroundEnabled] = useState(false)
   const [locationPermission, setLocationPermission] = useState<Location.LocationPermissionResponse | null>(null)
   const [backgroundPermission, setBackgroundPermission] = useState<Location.LocationPermissionResponse | null>(null)
@@ -289,6 +268,7 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
         Alert.alert("Error", "Please sign in to start location sharing")
         return false
       }
+      setIsStarting(true)
 
       // Check permissions
       if (!locationPermission || locationPermission.status !== "granted") {
@@ -296,9 +276,10 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
         if (!granted) return false
       }
 
-      // Store active group
+  // Store active group
       activeGroupId.current = groupId
-      await AsyncStorage.setItem("active_group_id", groupId)
+  await AsyncStorage.setItem("active_group_id", groupId)
+  await AsyncStorage.setItem("is_tracking", "true")
 
       // Start foreground tracking
       watchSubscription.current = await Location.watchPositionAsync(
@@ -313,7 +294,15 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
         },
       )
 
-      if (settings.enableBackground && backgroundPermission?.status === "granted") {
+      // Ensure background permission if desired
+      if (settings.enableBackground && backgroundPermission?.status !== "granted") {
+        const bgGranted = await requestBackgroundPermission()
+        if (!bgGranted) {
+          console.warn("Background permission not granted; background updates will be disabled")
+        }
+      }
+
+      if (settings.enableBackground && (backgroundPermission?.status === "granted" || (await Location.getBackgroundPermissionsAsync()).status === "granted")) {
         await Location.startLocationUpdatesAsync(BackgroundTaskManager.BACKGROUND_LOCATION_TASK, {
           accuracy: Location.LocationAccuracy.High,
           timeInterval: 15000, // 15 seconds in background
@@ -338,11 +327,14 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
       console.error("Error starting location tracking:", error)
       Alert.alert("Error", "Failed to start location tracking")
       return false
+    } finally {
+      setIsStarting(false)
     }
   }
 
   const stopTracking = async () => {
     try {
+      setIsStopping(true)
       // Stop foreground tracking
       if (watchSubscription.current) {
         watchSubscription.current.remove()
@@ -356,7 +348,8 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
 
       // Clear active group
       activeGroupId.current = null
-      await AsyncStorage.removeItem("active_group_id")
+  await AsyncStorage.removeItem("active_group_id")
+  await AsyncStorage.setItem("is_tracking", "false")
 
       // Sync any remaining cached locations
       await syncCachedLocations()
@@ -365,6 +358,8 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
       setCurrentLocation(null)
     } catch (error) {
       console.error("Error stopping location tracking:", error)
+    } finally {
+      setIsStopping(false)
     }
   }
 
@@ -398,6 +393,20 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
     }
   }
 
+  const getCurrentPosition = async (): Promise<Location.LocationObject | null> => {
+    try {
+      console.log("📍 Getting current position from hook...")
+      const location = await Location.getCurrentPositionAsync({
+        accuracy: Location.LocationAccuracy.High,
+      })
+      setCurrentLocation(location)
+      return location
+    } catch (error) {
+      console.error("Error getting current position:", error)
+      return null
+    }
+  }
+
   const getLastKnownLocations = async (): Promise<LocationUpdate[]> => {
     try {
       const cached = await AsyncStorage.getItem(LOCATION_STORAGE_KEY)
@@ -422,6 +431,8 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
         currentLocation,
         isTracking,
         isBackgroundEnabled,
+        isStarting,
+        isStopping,
         locationPermission,
         backgroundPermission,
         startTracking,
@@ -431,6 +442,7 @@ export function LocationProvider({ children }: { children: React.ReactNode }) {
         updateLocationSettings,
         getLastKnownLocations,
         clearLocationCache,
+        getCurrentPosition,
       }}
     >
       {children}
