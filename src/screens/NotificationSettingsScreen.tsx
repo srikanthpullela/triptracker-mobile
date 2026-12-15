@@ -178,7 +178,7 @@ export default function NotificationSettingsScreen({ onBack }: NotificationSetti
                 onValueChange={(value) => handleSettingChange("proximityDistance", value)}
                 minimumTrackTintColor="#3b82f6"
                 maximumTrackTintColor="#404040"
-                thumbStyle={{ backgroundColor: "#3b82f6" }}
+                thumbTintColor="#3b82f6"
               />
               <View style={styles.sliderLabels}>
                 <Text style={styles.sliderLabelText}>100m</Text>

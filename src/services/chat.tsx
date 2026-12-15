@@ -38,16 +38,27 @@ export function ChatProvider({ children }: { children: React.ReactNode }) {
     if (!user || !message.trim()) return { error: "Invalid message or user" }
 
     try {
-      const { error } = await supabase.from("chat_messages").insert({
+      console.log(`💬 Sending message to group ${groupId}: ${message.startsWith('[SOS]') ? 'SOS ALERT' : 'Regular message'}`)
+      
+      // Use timeout protection for message sending
+      const sendPromise = supabase.from("chat_messages").insert({
         group_id: groupId,
         user_id: user.id,
         message: message.trim(),
       })
 
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('Message send timeout')), 8000)
+      })
+
+      const { error } = await Promise.race([sendPromise, timeoutPromise]) as any
+
       if (error) throw error
+      
+      console.log(`✅ Message sent successfully`)
       return {}
     } catch (error: any) {
-      console.error("Error sending message:", error)
+      console.error("🚨 Error sending message:", error)
       return { error: error.message || "Failed to send message" }
     }
   }

@@ -15,27 +15,75 @@
       "**/*"
     ],
     "plugins": [
-      "expo-location",
-      "expo-task-manager"
+      [
+        "expo-location",
+        {
+          "locationAlwaysAndWhenInUsePermission": "TripTracker needs access to location when open and in the background to share your real-time location with your group members for safety and coordination.",
+          "locationAlwaysPermission": "TripTracker needs access to location in the background to continuously share your location with your group members even when the app is minimized.",
+          "locationWhenInUsePermission": "TripTracker needs access to location to show your current position and share it with your group members.",
+          "isIosBackgroundLocationEnabled": true,
+          "isAndroidBackgroundLocationEnabled": true,
+          "isAndroidForegroundServiceEnabled": true
+        }
+      ],
+      "expo-task-manager",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/icon.png",
+          "color": "#1a1a1a",
+          "defaultChannel": "default"
+        }
+      ],
+      [
+        "@react-native-firebase/app",
+        {
+          "android": {
+            "googleServicesFile": "./android/app/google-services.json"
+          },
+          "ios": {
+            "googleServicesFile": "./ios/GoogleService-Info.plist"
+          }
+        }
+      ],
+      "@react-native-firebase/messaging"
     ],
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.yourcompany.triptracker",
       "icon": "./assets/icon.png",
+      "buildNumber": "1",
+      "infoPlist": {
+        "UIBackgroundModes": [
+          "location",
+          "background-processing",
+          "background-fetch",
+          "remote-notification"
+        ],
+        "NSLocationWhenInUseUsageDescription": "TripTracker uses your location while the app is in use to show your current position and share it with group members.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "TripTracker needs background access to continuously share your location with your group for safety and coordination even when the app is minimized.",
+        "NSLocationAlwaysUsageDescription": "TripTracker requires always-on location access to keep sharing your location in the background.",
+        "ITSAppUsesNonExemptEncryption": false
+      },
       "config": {
         "googleMapsApiKey": "$EXPO_PUBLIC_GOOGLE_MAPS_API_KEY"
       }
     },
     "android": {
       "package": "com.yourcompany.triptracker",
+      "versionCode": 1,
       "permissions": [
         "android.permission.ACCESS_COARSE_LOCATION",
-  "android.permission.ACCESS_FINE_LOCATION",
-  "android.permission.ACCESS_BACKGROUND_LOCATION"
+        "android.permission.ACCESS_FINE_LOCATION",
+        "android.permission.ACCESS_BACKGROUND_LOCATION",
+        "android.permission.FOREGROUND_SERVICE",
+        "android.permission.FOREGROUND_SERVICE_LOCATION",
+        "android.permission.WAKE_LOCK",
+        "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS"
       ],
       "icon": "./assets/icon.png",
       "adaptiveIcon": {
-        "foregroundImage": "./assets/adaptive-icon.png",
+        "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#1a1a1a"
       },
       "notification": {

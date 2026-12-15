@@ -26,37 +26,109 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const initializeAuth = async () => {
       try {
         console.log("🔄 Initializing authentication...")
+        setLoading(true)
         
-        // Test Supabase connection first with detailed diagnostics
-        const connectionTest = await testSupabaseConnection()
-        if (!connectionTest.success) {
-          DevAlert.error("Authentication Service Connection Failed", connectionTest.error || "Unknown error")
-          console.error("🚨 Connection test details:", connectionTest.details)
+        // Set a timeout for the entire initialization process
+        const initTimeout = setTimeout(() => {
+          console.warn("⏰ Auth initialization timeout - forcing completion")
           setLoading(false)
-          return
+        }, 10000) // 10 second timeout
+
+        try {
+          // Test Supabase connection first with shorter timeout
+          console.log("🔍 Testing Supabase connection...")
+          const connectionTest = await Promise.race([
+            testSupabaseConnection(),
+            new Promise((_, reject) => 
+              setTimeout(() => reject(new Error('Connection test timeout')), 5000)
+            )
+          ]) as any
+
+          if (!connectionTest.success) {
+            console.error("🚨 Connection test failed:", connectionTest.error)
+            clearTimeout(initTimeout)
+            setLoading(false)
+            return
+          }
+
+          console.log("✅ Supabase connection verified")
+
+          // Get initial session with timeout
+          console.log("🔍 Getting initial session...")
+          const sessionResult = await Promise.race([
+            supabase.auth.getSession(),
+            new Promise((_, reject) => 
+              setTimeout(() => reject(new Error('Session fetch timeout')), 5000)
+            )
+          ]) as any
+
+          const { data: { session }, error } = sessionResult
+          
+          if (error) {
+            console.error("🚨 Session error:", error)
+            clearTimeout(initTimeout)
+            setLoading(false)
+            return
+          }
+
+          if (session?.user) {
+            console.log("👤 Existing session found, checking validity...")
+            
+            // Check if token is expired or close to expiring
+            const now = Date.now() / 1000
+            const expiresAt = session.expires_at || 0
+            const timeUntilExpiry = expiresAt - now
+            
+            if (timeUntilExpiry < 300) { // Less than 5 minutes left
+              console.warn("⏰ Token expiring soon, attempting refresh...")
+              try {
+                const refreshPromise = supabase.auth.refreshSession()
+                const refreshTimeout = new Promise((_, reject) => 
+                  setTimeout(() => reject(new Error('Refresh timeout')), 8000)
+                )
+                
+                const { data: refreshData, error: refreshError } = await Promise.race([
+                  refreshPromise, 
+                  refreshTimeout
+                ]) as any
+                
+                if (refreshError || !refreshData.session) {
+                  console.warn("🔄 Token refresh failed, clearing session:", refreshError)
+                  await supabase.auth.signOut()
+                  clearTimeout(initTimeout)
+                  setLoading(false)
+                  return
+                }
+                console.log("✅ Token refreshed successfully")
+                await fetchUserProfile(refreshData.session.user.id)
+              } catch (refreshError) {
+                console.warn("🚨 Token refresh error, signing out:", refreshError)
+                await supabase.auth.signOut()
+                clearTimeout(initTimeout)
+                setLoading(false)
+                return
+              }
+            } else if (timeUntilExpiry > 0) {
+              console.log("✅ Valid session found, fetching user profile...")
+              await fetchUserProfile(session.user.id)
+            } else {
+              console.warn("🚨 Token already expired, signing out...")
+              await supabase.auth.signOut()
+              clearTimeout(initTimeout)
+              setLoading(false)
+              return
+            }
+          } else {
+            console.log("👤 No existing session found")
+          }
+        } catch (timeoutError) {
+          console.warn("⏰ Auth initialization step timed out:", timeoutError)
         }
-
-        console.log("✅ Supabase connection verified")
-
-        // Get initial session
-        const { data: { session }, error } = await supabase.auth.getSession()
         
-        if (error) {
-          const friendlyError = handleSupabaseError(error, "Initial Session")
-          DevAlert.error("Failed to get initial session", friendlyError)
-          setLoading(false)
-          return
-        }
-
-        if (session?.user) {
-          console.log("👤 Existing session found, fetching user profile...")
-          await fetchUserProfile(session.user.id)
-        } else {
-          console.log("👤 No existing session found")
-          setLoading(false)
-        }
+        clearTimeout(initTimeout)
+        setLoading(false)
       } catch (error) {
-        DevAlert.error("Error initializing authentication", error)
+        console.error("🚨 Error initializing authentication:", error)
         setLoading(false)
       }
     }
@@ -68,7 +140,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       data: { subscription },
     } = supabase.auth.onAuthStateChange(async (event, session) => {
       try {
-        DevAlert.info(`Auth state changed: ${event}`)
+        console.log(`📱 Auth state changed: ${event}`)
         
         if (session?.user) {
           await fetchUserProfile(session.user.id)
@@ -77,7 +149,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setLoading(false)
         }
       } catch (error) {
-        DevAlert.error("Error handling auth state change", error)
+        console.error("🚨 Error handling auth state change:", error)
         setLoading(false)
       }
     })
@@ -87,25 +159,33 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const fetchUserProfile = async (userId: string) => {
     try {
-      DevAlert.info(`Fetching user profile for ID: ${userId}`)
+      console.log(`🔍 Fetching user profile for ID: ${userId.substring(0, 8)}...`)
       
-      const { data, error } = await supabase.from("users").select("*").eq("id", userId).single()
+      // Add timeout to profile fetch
+      const profileResult = await Promise.race([
+        supabase.from("users").select("*").eq("id", userId).single(),
+        new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('Profile fetch timeout')), 5000)
+        )
+      ]) as any
+
+      const { data, error } = profileResult
 
       if (error) {
-        const errorMessage = handleSupabaseError(error, "fetchUserProfile")
-        DevAlert.error(`Failed to fetch user profile: ${errorMessage}`)
+        console.error("🚨 Failed to fetch user profile:", error)
         throw error
       }
       
       if (!data) {
-        DevAlert.warning("No user data returned from profile fetch")
+        console.warn("⚠️ No user data returned from profile fetch")
         return
       }
 
       setUser(data)
-      DevAlert.success("User profile fetched successfully")
+      console.log("✅ User profile fetched successfully")
     } catch (error) {
-      DevAlert.error("Error fetching user profile", error)
+      console.error("🚨 Error fetching user profile:", error)
+      // Don't throw error here - allow app to continue
     } finally {
       setLoading(false)
     }

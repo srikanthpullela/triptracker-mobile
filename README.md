@@ -107,6 +107,13 @@ src/
 - **iOS**: Ensure "Always" location permission is granted in Settings
 - **Android**: Disable battery optimization for the app in device settings
 
+#### Expo Go vs Development builds
+- Background location tasks (TaskManager + startLocationUpdatesAsync) do NOT work reliably in the Expo Go app. To test background tracking you must either:
+   - Build and install a development client (dev build) using EAS, or
+   - Build a standalone APK / IPA for testing.
+
+   In short: Expo Go is fine for foreground location and UI testing, but background location requires a dev-client or standalone build.
+
 ### Map Issues
 - Verify Google Maps API key is configured correctly
 - Check network connectivity for map tiles

@@ -1,14 +1,17 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { StatusBar } from 'expo-status-bar';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import * as Notifications from 'expo-notifications';
 
 // Import providers
 import { AuthProvider, useAuth } from './src/services/auth';
 import { LocationProvider } from './src/services/location';
 import { RealtimeLocationProvider } from './src/services/realtimeLocation';
-import { NotificationProvider } from './src/services/notifications';
+import { NotificationProvider } from './src/services/enhancedNotifications';
 import { GroupProvider, useGroups } from './src/services/groups';
+// Import background tasks to ensure they are registered
+import './src/services/backgroundTasks';
 
 // Import screens
 import AuthScreen from './src/screens/AuthScreen';
@@ -27,28 +30,88 @@ import { ErrorBoundary } from './src/components/ErrorBoundary';
 import { StyleSheet } from 'react-native';
 import type { Group } from './src/types';
 
+// Configure notifications for foreground services
+Notifications.setNotificationHandler({
+  handleNotification: async () => ({
+    shouldShowAlert: false, // Don't show alert for foreground service notifications
+    shouldPlaySound: false,
+    shouldSetBadge: false,
+    shouldShowBanner: false,
+    shouldShowList: false,
+  }),
+});
+
+// Configure notification categories for location sharing
+const configureNotifications = async () => {
+  try {
+    await Notifications.setNotificationCategoryAsync('location-sharing', [
+      {
+        identifier: 'open-app',
+        buttonTitle: 'Open App',
+        options: {
+          opensAppToForeground: true,
+        },
+      },
+      {
+        identifier: 'stop-sharing',
+        buttonTitle: 'Stop Sharing',
+        options: {
+          opensAppToForeground: false,
+        },
+      },
+    ]);
+  } catch (error) {
+    console.warn('Failed to configure notification categories:', error);
+  }
+};
+
 function AppContent() {
   const { user, loading } = useAuth();
   const { activeGroup, setActiveGroup } = useGroups();
+  // Always start on group selection screen after login
   const [currentScreen, setCurrentScreen] = useState<'groupSelection' | 'main' | 'chat' | 'notifications'>('groupSelection');
+  const [isAppReady, setIsAppReady] = useState(false);
 
-  // Sync currentScreen with activeGroup state (but don't override manual navigation)
+  // Configure notifications on app start
+  useEffect(() => {
+    configureNotifications();
+  }, []);
+
+  // Handle app ready state to prevent flash
+  useEffect(() => {
+    if (!loading) {
+      // Add small delay to ensure smooth transition
+      const timer = setTimeout(() => {
+        setIsAppReady(true);
+      }, 100);
+      
+      return () => clearTimeout(timer);
+    }
+  }, [loading]);
+
+  // Ensure we always start on group selection after login
+  useEffect(() => {
+    if (user && isAppReady && currentScreen !== 'groupSelection') {
+      console.log("🏠 User logged in - ensuring we're on group selection screen");
+      setCurrentScreen('groupSelection');
+    }
+  }, [user, isAppReady]);
+
+  // Sync currentScreen with activeGroup state (but don't auto-navigate)
   React.useEffect(() => {
     console.log("🔄 App navigation: activeGroup changed:", activeGroup ? `"${activeGroup.name}"` : "null");
-    console.log("� Current screen:", currentScreen);
+    console.log("📱 Current screen:", currentScreen);
     
-    // Only auto-navigate to main if we're on group selection and have an active group
-    if (activeGroup && currentScreen === 'groupSelection') {
-      console.log("📍 Auto-setting currentScreen to 'main'");
-      setCurrentScreen('main');
-    }
-    // Don't auto-navigate away from groupSelection if user manually went there
+    // Don't auto-navigate - let user manually choose to track
+    // Users should stay on group selection screen and manually start tracking
   }, [activeGroup]);
 
-  if (loading) {
+  // Show loading spinner while auth is loading or app isn't ready
+  if (loading || !isAppReady) {
     return <LoadingSpinner />;
   }
 
+  // Only show auth screen after loading is complete and user is not authenticated
   if (!user) {
     return <AuthScreen />;
   }
@@ -67,6 +130,7 @@ function AppContent() {
       await setActiveGroup(group);
       console.log("✅ Active group set successfully");
       
+      // Now navigate to tracking screen when user explicitly selects a group
       console.log("🔄 Setting current screen to main...");
       setCurrentScreen('main');
       console.log("✅ Screen set to main");

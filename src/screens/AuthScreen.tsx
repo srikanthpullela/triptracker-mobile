@@ -6,16 +6,18 @@ import {
   Text,
   TextInput,
   TouchableOpacity,
+  TouchableWithoutFeedback,
   StyleSheet,
-  Alert,
   KeyboardAvoidingView,
   Platform,
   ScrollView,
   Animated,
+  Keyboard,
 } from "react-native"
 import { useAuth } from "@/hooks/useAuth"
 import { Ionicons } from "@expo/vector-icons"
 import { LoadingSpinner } from "@/components/LoadingSpinner"
+import { Toast } from "@/components/Toast"
 import { ErrorBoundary } from "@/components/ErrorBoundary"
 import { DevAlert, safeAsync } from "@/utils/devAlert"
 
@@ -28,8 +30,17 @@ export default function AuthScreen() {
   const [loading, setLoading] = useState(false)
   const [showPassword, setShowPassword] = useState(false)
   const fadeAnim = useState(new Animated.Value(0))[0]
+  const [toast, setToast] = useState<{ message: string; type: "success" | "error" | "info"; visible: boolean }>({
+    message: "",
+    type: "info",
+    visible: false,
+  })
 
   const { signIn, signUp } = useAuth()
+
+  const showToast = (message: string, type: "success" | "error" | "info" = "info") => {
+    setToast({ message, type, visible: true })
+  }
 
   useState(() => {
     Animated.timing(fadeAnim, {
@@ -42,7 +53,7 @@ export default function AuthScreen() {
   const handleAuth = async () => {
     if (!email || !password || (isSignUp && !name)) {
       DevAlert.warning("Missing required fields")
-      Alert.alert("Error", "Please fill in all required fields")
+      showToast("Please fill in all required fields", "error")
       return
     }
 
@@ -52,22 +63,42 @@ export default function AuthScreen() {
     const result = await safeAsync(async () => {
       // Check network connectivity first
       try {
+        console.log("🔍 Testing network connectivity...")
         const controller = new AbortController()
         const timeoutId = setTimeout(() => controller.abort(), 5000)
         
-        const response = await fetch('https://www.google.com', { 
-          method: 'HEAD',
-          signal: controller.signal
-        })
+        // Test with multiple endpoints for better reliability
+        const connectivityTests = [
+          fetch('https://www.google.com', { 
+            method: 'HEAD',
+            signal: controller.signal
+          }),
+          fetch('https://httpbin.org/status/200', { 
+            method: 'HEAD',
+            signal: controller.signal
+          })
+        ]
+        
+        try {
+          await Promise.any(connectivityTests)
+          console.log("✅ Network connectivity verified")
+        } catch (networkError) {
+          throw new Error('No internet connection available')
+        }
         
         clearTimeout(timeoutId)
         
-        if (!response.ok) {
-          throw new Error('Network connectivity test failed')
-        }
       } catch (networkError: any) {
-        const errorMessage = networkError?.message || 'Unknown network error'
-        throw new Error(`Network connectivity issue: ${errorMessage}. Please check your internet connection.`)
+        console.error("🚨 Network connectivity failed:", networkError)
+        let errorMessage = 'Please check your internet connection and try again.'
+        
+        if (networkError?.name === 'AbortError') {
+          errorMessage = 'Connection timeout. Please check your internet and try again.'
+        } else if (networkError?.message?.includes('No internet')) {
+          errorMessage = 'No internet connection. Please connect to WiFi or cellular data.'
+        }
+        
+        throw new Error(errorMessage)
       }
 
       const authResult = isSignUp 
@@ -86,6 +117,12 @@ export default function AuthScreen() {
           errorMessage = "This email is already registered. Try signing in instead."
         } else if (authResult.error.includes('Password should be at least 6 characters')) {
           errorMessage = "Password must be at least 6 characters long."
+        } else if (authResult.error.includes('AuthRetryableFetchError')) {
+          errorMessage = "Connection timeout. Please check your internet and try again."
+        } else if (authResult.error.includes('session has expired')) {
+          errorMessage = "Your session has expired. Please sign in again."
+        } else if (authResult.error.includes('refresh_token')) {
+          errorMessage = "Authentication expired. Please sign in again."
         }
         
         throw new Error(errorMessage)
@@ -96,15 +133,8 @@ export default function AuthScreen() {
     }, `${isSignUp ? 'Sign Up' : 'Sign In'} Authentication`)
 
     if (!result) {
-      // Error was already handled by safeAsync
-      Alert.alert(
-        "Authentication Failed", 
-        "Please check your internet connection and try again. If the problem persists, contact support.",
-        [
-          { text: "Retry", onPress: () => handleAuth() },
-          { text: "Cancel" }
-        ]
-      )
+      // Error was already handled by safeAsync, show user-friendly message with retry option
+      showToast("Authentication failed. Tap to retry.", "error")
     }
 
     setLoading(false)
@@ -115,8 +145,13 @@ export default function AuthScreen() {
   }
 
   return (
-    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === "ios" ? "padding" : "height"}>
-      <ScrollView contentContainerStyle={styles.scrollContainer}>
+    <KeyboardAvoidingView style={styles.container} behavior={Platform.OS === "ios" ? "padding" : undefined}>
+      <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
+      <ScrollView
+        contentContainerStyle={styles.scrollContainer}
+        keyboardShouldPersistTaps="handled"
+        automaticallyAdjustKeyboardInsets
+      >
         <Animated.View style={{ opacity: fadeAnim }}>
           <View style={styles.header}>
             <Ionicons name="location" size={60} color="#3b82f6" />
@@ -200,7 +235,15 @@ export default function AuthScreen() {
             <Text style={styles.footerText}>By continuing, you agree to our Terms of Service and Privacy Policy</Text>
           </View>
         </Animated.View>
-      </ScrollView>
+        </ScrollView>
+      </TouchableWithoutFeedback>
+      
+      <Toast
+        message={toast.message}
+        type={toast.type}
+        visible={toast.visible}
+        onHide={() => setToast({ ...toast, visible: false })}
+      />
     </KeyboardAvoidingView>
   )
 }
@@ -220,17 +263,20 @@ const styles = StyleSheet.create({
     marginBottom: 48,
   },
   title: {
-    fontSize: 32,
-    fontWeight: "bold",
+    fontSize: 36,
+    fontWeight: "800",
     color: "#ffffff",
     marginTop: 16,
     marginBottom: 8,
+    letterSpacing: 1,
   },
   subtitle: {
     fontSize: 16,
-    color: "#6b7280",
+    color: "#9ca3af",
     textAlign: "center",
     lineHeight: 24,
+    marginHorizontal: 20,
+    fontWeight: "400",
   },
   form: {
     marginBottom: 32,
@@ -238,38 +284,55 @@ const styles = StyleSheet.create({
   inputContainer: {
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: "#2d2d2d",
-    borderRadius: 12,
+    backgroundColor: "#2a2a2a",
+    borderRadius: 16,
     marginBottom: 16,
     paddingHorizontal: 16,
     paddingVertical: 4,
+    borderWidth: 1,
+    borderColor: "#374151",
+    shadowColor: "#000000",
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.1,
+    shadowRadius: 4,
+    elevation: 2,
   },
   inputIcon: {
     marginRight: 12,
+    opacity: 0.7,
   },
   input: {
     flex: 1,
     color: "#ffffff",
     fontSize: 16,
     paddingVertical: 16,
+    fontWeight: "500",
   },
   eyeIcon: {
     padding: 4,
+    opacity: 0.7,
   },
   button: {
     backgroundColor: "#3b82f6",
-    borderRadius: 12,
-    paddingVertical: 16,
+    borderRadius: 16,
+    paddingVertical: 18,
     alignItems: "center",
     marginTop: 8,
+    shadowColor: "#3b82f6",
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 4,
   },
   buttonDisabled: {
     opacity: 0.6,
+    shadowOpacity: 0.1,
   },
   buttonText: {
     color: "#ffffff",
     fontSize: 16,
-    fontWeight: "600",
+    fontWeight: "700",
+    letterSpacing: 0.5,
   },
   switchButton: {
     alignItems: "center",

@@ -1,7 +1,7 @@
 "use client"
 
 import { useState, useEffect, useRef } from "react"
-import { View, StyleSheet, Dimensions, TouchableOpacity, Text, Alert, Linking, Platform, Modal, ActivityIndicator, AppState, type AppStateStatus } from "react-native"
+import { View, StyleSheet, Dimensions, TouchableOpacity, Text, Alert, Linking, Platform, Modal, ActivityIndicator, AppState, BackHandler, type AppStateStatus } from "react-native"
 import MapView, { Marker, type Region } from "react-native-maps"
 import { Ionicons } from "@expo/vector-icons"
 import { useLocation } from "@/hooks/useLocation"
@@ -58,6 +58,7 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
   const [selectedMember, setSelectedMember] = useState<MemberLocation | null>(null)
   const [centerLoading, setCenterLoading] = useState(false)
   const [myLocationLoading, setMyLocationLoading] = useState(false)
+  const [showGroupMenu, setShowGroupMenu] = useState(false)
 
   // Immediate validation on mount
   useEffect(() => {
@@ -94,8 +95,8 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
   const { user } = useAuth()
   const { currentLocation, isTracking, startTracking, stopTracking } = useLocation()
   const { updateUserLocation } = useRealtimeLocation()
-  const { sendProximityAlert } = useNotifications()
-  const { setActiveGroup } = useGroups()
+  const { sendProximityAlert, sendSosPushToGroup } = useNotifications()
+  const { setActiveGroup, leaveGroup, subscribeToGroupChanges } = useGroups()
 
   const mapRef = useRef<MapView>(null)
   const memberListHeight = useSharedValue(0)
@@ -128,12 +129,32 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
   }, [mapLoading])
 
   useEffect(() => {
+    let unsubscribeGroupChanges: (() => void) | null = null
+    
     if (group) {
       try {
         console.log("🔄 MainScreen: Initializing group:", group.name)
         // Don't call setActiveGroup here - it's already set by App.tsx
         loadGroupMembers()
         subscribeToLocationUpdates()
+        
+        // Subscribe to group membership changes
+        unsubscribeGroupChanges = subscribeToGroupChanges(group.id, (event, userName) => {
+          if (event === 'joined') {
+            setToast({
+              message: `${userName} joined the group`,
+              type: "info",
+              visible: true,
+            })
+          } else if (event === 'left') {
+            setToast({
+              message: `${userName} left the group`,
+              type: "info",  
+              visible: true,
+            })
+          }
+        })
+        
   // Presence ping only if sharing is active
   if (isTracking && currentLocation) {
           try {
@@ -159,12 +180,29 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
     return () => {
       try {
         console.log("🧹 MainScreen: Cleaning up subscriptions")
+        if (unsubscribeGroupChanges) {
+          unsubscribeGroupChanges()
+        }
         supabase.removeAllChannels()
       } catch (error) {
         console.error("Error cleaning up channels:", error)
       }
     }
   }, [group])
+
+  // Handle hardware back button
+  useEffect(() => {
+    const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
+      console.log("🔙 Hardware back button pressed in MainScreen")
+      if (onBack) {
+        onBack()
+        return true // Prevent default behavior
+      }
+      return false // Allow default behavior if no onBack handler
+    })
+
+    return () => backHandler.remove()
+  }, [onBack])
 
   // Presence: broadcast our app state (active/background) and track others'
   useEffect(() => {
@@ -466,6 +504,23 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
     setCenterLoading(false)
   }
 
+  const centerMapOnMember = (memberLocation: MemberLocation) => {
+    if (!memberLocation || !memberLocation.latitude || !memberLocation.longitude) return
+    
+    const region: Region = {
+      latitude: memberLocation.latitude,
+      longitude: memberLocation.longitude,
+      latitudeDelta: 0.005, // Zoom in closer to see the specific member
+      longitudeDelta: 0.005,
+    }
+    
+    mapRef.current?.animateToRegion(region, 1000)
+    setMapRegion(region)
+    
+    // Show a toast to indicate which member we're viewing
+    showToast(`Viewing ${memberLocation.user.name}'s location`, "info")
+  }
+
   const centerOnMyLocation = () => {
     if (!currentLocation) return
     setMyLocationLoading(true)
@@ -539,26 +594,8 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
   }
 
   const handleMarkerPress = (memberLocation: MemberLocation) => {
-    if (!currentLocation) return
-
-    const distance = calculateDistance(
-      currentLocation.coords.latitude,
-      currentLocation.coords.longitude,
-      memberLocation.latitude,
-      memberLocation.longitude,
-    )
-
-    Alert.alert(
-      memberLocation.user.name,
-      `Distance: ${formatDistance(distance)}\nSpeed: ${formatSpeed(memberLocation.speed)}`,
-      [
-        { text: "Cancel", style: "cancel" },
-        {
-          text: "Get Directions",
-          onPress: () => openDirectionsChoice(memberLocation.latitude, memberLocation.longitude, memberLocation.user.name),
-        },
-      ],
-    )
+    // Use the modern modal approach instead of old alert
+    handleMemberInfo(memberLocation)
   }
 
   const handleMemberInfo = (memberLocation: MemberLocation) => {
@@ -589,6 +626,8 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
                 message,
               })
               if (error) throw error
+              // Fire push notifications to other members
+              sendSosPushToGroup(group.id, 'SOS Alert', `${user.name} needs help!`)
               showToast('SOS sent', 'success')
             } catch (e) {
               console.error('Error sending SOS:', e)
@@ -652,6 +691,53 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
     } catch (error) {
       console.error("❌ Error handling back navigation:", error)
     }
+  }
+
+  const handleLeaveGroup = async () => {
+    if (!group) return
+
+    Alert.alert(
+      "Leave Group",
+      `Are you sure you want to leave "${group.name}"? You'll need to join again with the group code.`,
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Leave",
+          style: "destructive",
+          onPress: async () => {
+            try {
+              const result = await leaveGroup(group.id)
+              if (result.error) {
+                setToast({
+                  message: result.error,
+                  type: "error",
+                  visible: true,
+                })
+              } else {
+                setToast({
+                  message: "Successfully left the group",
+                  type: "success",
+                  visible: true,
+                })
+                // Navigate back to group selection
+                if (onBack) {
+                  onBack()
+                } else {
+                  setActiveGroup(null)
+                }
+              }
+            } catch (error) {
+              setToast({
+                message: "Failed to leave group",
+                type: "error",
+                visible: true,
+              })
+            }
+            setShowGroupMenu(false)
+          },
+        },
+      ]
+    )
   }
 
   const handleMapReady = () => {
@@ -843,6 +929,7 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
               }}
               title={memberLocation.user.name}
               description={`Speed: ${formatSpeed(memberLocation.speed)}`}
+              onPress={() => handleMemberInfo(memberLocation)}
             >
               <View style={styles.markerContainer}>
                 <View style={[
@@ -875,6 +962,9 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
           <Text style={styles.groupName}>{group?.name}</Text>
           <Text style={styles.groupCode}>Code: {group?.code}</Text>
         </View>
+        <TouchableOpacity style={styles.menuButton} onPress={() => setShowGroupMenu(true)}>
+          <Ionicons name="ellipsis-vertical" size={24} color="#ffffff" />
+        </TouchableOpacity>
       </View>
 
       <View style={styles.controlPanel}>
@@ -941,24 +1031,21 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
 
           return (
             <View key={memberLocation.user_id} style={styles.memberItem}>
-              <TouchableOpacity onPress={() => handleMarkerPress(memberLocation)}>
+              <TouchableOpacity style={styles.memberMainContent} onPress={() => centerMapOnMember(memberLocation)}>
                 <View style={[
                   styles.memberAvatar,
                   { backgroundColor: appStatesByUser[memberLocation.user_id] === 'background' ? '#f59e0b' : getMarkerColor(memberLocation.user_id) },
                 ]}>
                   <Text style={styles.memberAvatarText}>{memberLocation.user.name.charAt(0).toUpperCase()}</Text>
                 </View>
+                <View style={styles.memberInfo}>
+                  <Text style={styles.memberName}>{memberLocation.user.name}</Text>
+                  <Text style={styles.memberDetails}>
+                    {formatDistance(distance)} • {formatSpeed(memberLocation.speed)}
+                  </Text>
+                </View>
               </TouchableOpacity>
-              <View style={styles.memberInfo}>
-                <Text style={styles.memberName}>{memberLocation.user.name}</Text>
-                <Text style={styles.memberDetails}>
-                  {formatDistance(distance)} • {formatSpeed(memberLocation.speed)}
-                </Text>
-              </View>
               <View style={styles.memberActionsRow}>
-                <TouchableOpacity style={styles.memberActionBtn} onPress={() => handleMemberInfo(memberLocation)}>
-                  <Ionicons name="information-circle-outline" size={22} color="#60a5fa" />
-                </TouchableOpacity>
                 <TouchableOpacity style={styles.memberActionBtn} onPress={() => handleMemberNavigate(memberLocation)}>
                   <Ionicons name="navigate-outline" size={22} color="#10b981" />
                 </TouchableOpacity>
@@ -1043,6 +1130,24 @@ function MainScreenComponent({ group, onBack }: MainScreenProps) {
           </View>
         </View>
       </Modal>
+
+      {/* Group Menu Modal */}
+      <Modal visible={showGroupMenu} transparent animationType="fade" onRequestClose={() => setShowGroupMenu(false)}>
+        <TouchableOpacity style={styles.modalOverlay} onPress={() => setShowGroupMenu(false)}>
+          <View style={[styles.modalCard, { paddingBottom: 12, minWidth: 200 }]}>
+            <View style={styles.memberInfoHeader}>
+              <Text style={styles.memberListTitle}>Group Options</Text>
+              <TouchableOpacity onPress={() => setShowGroupMenu(false)}>
+                <Ionicons name="close" size={24} color="#ffffff" />
+              </TouchableOpacity>
+            </View>
+            <TouchableOpacity style={[styles.controlButton, { backgroundColor: "#ef4444" }]} onPress={handleLeaveGroup}>
+              <Ionicons name="exit-outline" size={20} color="#ffffff" />
+              <Text style={[styles.controlButtonText, { color: "#ffffff" }]}>Leave Group</Text>
+            </TouchableOpacity>
+          </View>
+        </TouchableOpacity>
+      </Modal>
     </View>
   )
 }
@@ -1086,6 +1191,14 @@ const styles = StyleSheet.create({
   backButton: {
     padding: 8,
     backgroundColor: "#404040",
+    borderRadius: 8,
+    alignItems: "center",
+    justifyContent: "center",
+    minWidth: 40,
+    minHeight: 40,
+  },
+  menuButton: {
+    padding: 8,
     borderRadius: 8,
     alignItems: "center",
     justifyContent: "center",
@@ -1199,6 +1312,11 @@ const styles = StyleSheet.create({
     padding: 12,
     borderBottomWidth: 1,
     borderBottomColor: "#404040",
+  },
+  memberMainContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    flex: 1,
   },
   memberAvatar: {
     width: 32,

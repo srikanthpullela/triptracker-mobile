@@ -32,6 +32,8 @@ interface OpenStreetMapViewProps {
   showLiveLocation?: boolean;
   trackGroupMembers?: boolean;
   groupMembers?: GroupMember[];
+  // Presence states keyed by user id: 'active' | 'background'
+  appStatesByUser?: Record<string, 'active' | 'background'>;
   // Optional explicit recenter trigger from parent
   centerLat?: number;
   centerLng?: number;
@@ -55,6 +57,7 @@ export default function OpenStreetMapView({
   showLiveLocation = true,
   trackGroupMembers = true,
   groupMembers = [],
+  appStatesByUser = {},
   centerLat,
   centerLng,
   recenterKey,
@@ -365,9 +368,11 @@ export default function OpenStreetMapView({
       } catch (e) { console.error(e); }
     ` + groupMembers.map((member) => {
       const isRecent = now - new Date(member.timestamp).getTime() < STALE_MS;
-      const color = colorForId(member.id);
+      const presence = appStatesByUser?.[member.id];
+      const baseColor = colorForId(member.id);
+      const color = presence === 'background' ? '#f59e0b' : baseColor;
       const initial = (member.name || member.email || '?').trim().charAt(0).toUpperCase();
-      const dimStyle = isRecent ? '' : 'opacity: 0.45; filter: grayscale(100%);';
+      const dimStyle = presence === 'background' ? '' : (isRecent ? '' : 'opacity: 0.45; filter: grayscale(100%);');
       const popup = `<div style="font-family: Arial, sans-serif; min-width: 180px;">
         <h4 style=\"margin: 0 0 8px 0; color: #10b981;\">👤 ${member.name || member.email}</h4>
         <div style=\"font-size: 11px; line-height: 1.3;\">
@@ -400,8 +405,9 @@ export default function OpenStreetMapView({
             try {
               var el = window.groupMarkers[id]._icon; // Leaflet marker element
               if (el && el.firstChild) {
-                el.firstChild.style.opacity = ${isRecent ? '1' : '0.45'};
-                el.firstChild.style.filter = ${isRecent ? "'none'" : "'grayscale(100%)'"};
+                el.firstChild.style.opacity = ${presence === 'background' ? '1' : (isRecent ? '1' : '0.45')};
+                el.firstChild.style.filter = ${presence === 'background' ? "'none'" : (isRecent ? "'none'" : "'grayscale(100%)'")};
+                el.firstChild.style.backgroundColor = '${color}';
               }
             } catch (e) { /* ignore */ }
           }
@@ -417,7 +423,7 @@ export default function OpenStreetMapView({
   // Update group members when the array changes
   useEffect(() => {
     updateGroupMembersOnMap();
-  }, [groupMembers, mapLoaded, trackGroupMembers]);
+  }, [groupMembers, mapLoaded, trackGroupMembers, appStatesByUser]);
 
   // Prioritized recenter handling: coords > self > group, only when key changes
   useEffect(() => {

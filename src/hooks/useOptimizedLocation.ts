@@ -4,21 +4,24 @@ import { useMemo } from "react"
 import { useLocation } from "./useLocation"
 
 export const useOptimizedLocation = (updateInterval = 5000) => {
-  const { location, isTracking, startTracking, stopTracking } = useLocation()
+  // useLocation provides `currentLocation` (Location.LocationObject | null)
+  const { currentLocation, isTracking, startTracking, stopTracking } = useLocation()
 
   // Memoize location data to prevent unnecessary re-renders
   const optimizedLocation = useMemo(() => {
-    if (!location) return null
+    if (!currentLocation) return null
+
+    const { coords, timestamp } = currentLocation
 
     return {
-      latitude: Math.round(location.latitude * 1000000) / 1000000, // 6 decimal precision
-      longitude: Math.round(location.longitude * 1000000) / 1000000,
-      timestamp: location.timestamp,
-      accuracy: location.accuracy,
-      speed: location.speed,
-      heading: location.heading,
+      latitude: Math.round(coords.latitude * 1000000) / 1000000, // 6 decimal precision
+      longitude: Math.round(coords.longitude * 1000000) / 1000000,
+      timestamp,
+      accuracy: coords.accuracy,
+      speed: coords.speed,
+      heading: coords.heading,
     }
-  }, [location])
+  }, [currentLocation])
 
   return {
     location: optimizedLocation,

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from "react"
-import { View, Text, StyleSheet, TouchableOpacity, Alert, Dimensions, Linking, Platform, ScrollView, ActivityIndicator } from "react-native"
+import { View, Text, StyleSheet, TouchableOpacity, Alert, Dimensions, Linking, Platform, ScrollView, ActivityIndicator, AppState, BackHandler, type AppStateStatus } from "react-native"
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { Ionicons } from "@expo/vector-icons"
 import { Animated, Easing } from "react-native"
@@ -48,6 +48,8 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
   const hasShownConnectedToastRef = useRef(false)
   const lastMembersToastCountRef = useRef(0)
   const hasShownPermissionToastRef = useRef(false)
+  const presenceChannelRef = useRef<any>(null)
+  const [appStatesByUser, setAppStatesByUser] = useState<Record<string, 'active' | 'background'>>({})
 
   // Modern member sheet state
   type MemberView = {
@@ -106,7 +108,7 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
     showToast(`Joined ${group.name}`, "success")
     subscribeToGroup(group.id)
     
-    // Force request location permissions immediately
+    // Only request permissions, but DON'T auto-start tracking
     forceRequestLocationPermissions()
     
     return () => {
@@ -121,6 +123,63 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
       }
     }
   }, [group])
+
+  // Handle hardware back button
+  useEffect(() => {
+    const backHandler = BackHandler.addEventListener('hardwareBackPress', () => {
+      console.log("🔙 Hardware back button pressed in MainScreenOSMTest")
+      if (onBack) {
+        onBack()
+        return true // Prevent default behavior
+      }
+      return false // Allow default behavior if no onBack handler
+    })
+
+    return () => backHandler.remove()
+  }, [onBack])
+
+  // Presence: broadcast our app state (foreground/background) and reflect others'
+  useEffect(() => {
+    if (!group || !user) return
+    try {
+      const channel = supabase.channel(`presence_${group.id}`, { config: { presence: { key: user.id } } })
+      presenceChannelRef.current = channel
+
+      channel
+        .on('presence', { event: 'sync' }, () => {
+          try {
+            const state = channel.presenceState() as Record<string, Array<any>>
+            const map: Record<string, 'active' | 'background'> = {}
+            Object.entries(state).forEach(([uid, metas]) => {
+              const anyBg = (metas || []).some((m: any) => m?.app_state === 'background')
+              map[uid] = anyBg ? 'background' : 'active'
+            })
+            setAppStatesByUser(map)
+          } catch {}
+        })
+        .subscribe((status: any) => {
+          if (status === 'SUBSCRIBED') {
+            const current = AppState.currentState as AppStateStatus
+            const app_state = current === 'active' ? 'active' : 'background'
+            try { channel.track({ user_id: user.id, group_id: group.id, app_state, is_tracking: !!isTracking, updated_at: new Date().toISOString() }) } catch {}
+          }
+        })
+
+      return () => {
+        try { channel.unsubscribe(); presenceChannelRef.current = null } catch {}
+      }
+    } catch {}
+  }, [group?.id, user?.id])
+
+  useEffect(() => {
+    const handleState = (state: AppStateStatus) => {
+      const app_state = state === 'active' ? 'active' : 'background'
+      try { presenceChannelRef.current?.track?.({ user_id: user?.id, group_id: group?.id, app_state, is_tracking: !!isTracking, updated_at: new Date().toISOString() }) } catch {}
+    }
+    const sub = AppState.addEventListener('change', handleState)
+    handleState(AppState.currentState as AppStateStatus)
+    return () => { sub.remove() }
+  }, [isTracking, group?.id, user?.id])
 
   const forceRequestLocationPermissions = async () => {
     try {
@@ -142,9 +201,7 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
             timestamp: new Date(fresh.timestamp).toISOString(),
           } as any)
         }
-        if (group && !isTracking) {
-          setTimeout(() => handleStartTracking(), 1000)
-        }
+        // Auto-tracking removed - users should manually click "Start Sharing"
       } else {
         showToast("Location permission denied. Please enable in settings.", "error")
         Alert.alert(
@@ -434,105 +491,44 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
 
   return (
     <View style={styles.container}>
-      {/* Header with SOS */}
-      <View style={styles.header}>
+      {/* OpenStreetMap - Full Screen Background */}
+      <OpenStreetMapView
+        latitude={currentLocation?.coords.latitude ?? 0}
+        longitude={currentLocation?.coords.longitude ?? 0}
+        zoom={currentLocation ? 15 : 2}
+        style={styles.map}
+        onMapReady={handleMapReady}
+        groupId={group.id}
+        appStatesByUser={appStatesByUser}
+        showLiveLocation={isTracking}
+        trackGroupMembers={true}
+        groupMembers={groupMembers}
+        markers={[]}
+        centerLat={currentLocation?.coords.latitude}
+        centerLng={currentLocation?.coords.longitude}
+        recenterKey={recenterKey}
+        recenterGroupKey={recenterGroupKey}
+        autoCenter={autoCenter}
+        centerOnCoords={centerOnCoords}
+        centerCoordsKey={centerCoordsKey}
+      />
+
+      {/* Group Header - Now at bottom */}
+      <View style={styles.groupHeader}>
         <TouchableOpacity style={styles.backButton} onPress={handleBack}>
-          <Ionicons name="chevron-back" size={24} color="#ffffff" />
+          <Ionicons name="arrow-back" size={24} color="#ffffff" />
         </TouchableOpacity>
-        <View style={styles.headerContent}>
-          <Text style={styles.title}>{group.name}</Text>
-          <Text style={styles.subtitle}>Live Trip Tracking</Text>
+        <View style={styles.groupInfo}>
+          <Text style={styles.groupName}>{group.name}</Text>
+          <Text style={styles.groupCode}>#{group.code}</Text>
         </View>
-        <TouchableOpacity style={styles.sosHeaderButton} onPress={handleSendSOS}>
+        <TouchableOpacity style={styles.sosButton} onPress={handleSendSOS}>
           <Ionicons name="alert" size={18} color="#ffffff" />
-          <Text style={styles.sosHeaderText}>SOS</Text>
+          <Text style={styles.sosText}>SOS</Text>
         </TouchableOpacity>
       </View>
 
-      {/* Location Status Bar */}
-      <View style={styles.locationStatus}>
-        <View style={styles.statusItem}>
-          <Ionicons 
-            name="location" 
-            size={16} 
-            color={currentLocation ? "#10b981" : "#6b7280"} 
-          />
-          <Text style={[styles.statusText, { 
-            color: currentLocation ? "#10b981" : "#6b7280" 
-          }]}>
-            {currentLocation ? "Location Active" : "Getting Location..."}
-          </Text>
-        </View>
-        <View style={styles.statusItem}>
-          <Ionicons 
-            name="people" 
-            size={16} 
-            color={groupMembers.length > 0 ? "#10b981" : "#6b7280"} 
-          />
-          <Text style={[styles.statusText, { 
-            color: totalMembers > 0 ? "#10b981" : "#6b7280" 
-          }]}> 
-            {totalMembers} {totalMembers === 1 ? 'Member' : 'Members'}
-          </Text>
-        </View>
-        <View style={styles.statusItem}>
-          <Ionicons 
-            name={isConnected ? "wifi" : "wifi-outline"} 
-            size={16} 
-            color={isConnected ? "#10b981" : "#6b7280"} 
-          />
-          <Text style={[styles.statusText, { 
-            color: isConnected ? "#10b981" : "#6b7280" 
-          }]}>
-            {isConnected ? "Connected" : "Connecting..."}
-          </Text>
-        </View>
-      </View>
-
-      {/* OpenStreetMap with Enhanced Props */}
-      <View style={styles.mapContainer}>
-        <OpenStreetMapView
-          latitude={currentLocation?.coords.latitude ?? 0}
-          longitude={currentLocation?.coords.longitude ?? 0}
-          zoom={currentLocation ? 15 : 2}
-          style={styles.map}
-          onMapReady={handleMapReady}
-          groupId={group.id}
-          showLiveLocation={isTracking}
-          trackGroupMembers={true}
-          groupMembers={groupMembers}
-          markers={[]}
-          centerLat={currentLocation?.coords.latitude}
-          centerLng={currentLocation?.coords.longitude}
-          recenterKey={recenterKey}
-          recenterGroupKey={recenterGroupKey}
-          autoCenter={autoCenter}
-          centerOnCoords={centerOnCoords}
-          centerCoordsKey={centerCoordsKey}
-        />
-      </View>
-
-      {/* Group Members Panel */}
-      <View style={styles.membersPanel}>
-        <TouchableOpacity 
-          style={styles.membersPanelHeader}
-          onPress={openMembersSheet}
-        >
-          <View style={styles.membersHeaderContent}>
-            <Ionicons name="people" size={16} color="#3b82f6" />
-            <Text style={styles.membersPanelTitle}>
-              Group Members ({totalMembers})
-            </Text>
-          </View>
-          <Ionicons 
-            name={membersOpen ? "chevron-up" : "chevron-down"} 
-            size={16} 
-            color="#6b7280" 
-          />
-        </TouchableOpacity>
-      </View>
-
-      {/* Control Panel */}
+      {/* Control Buttons - Bottom Right */}
       <View style={styles.controlPanel}>
         <TouchableOpacity
           style={[styles.controlButton, styles.primaryButton, 
@@ -541,58 +537,57 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
           disabled={isStarting || isStopping}
         >
           <Ionicons 
-            name={isTracking ? "stop-circle" : "play-circle"} 
-            size={20} 
+            name={isTracking ? "radio-outline" : "radio"} 
+            size={24} 
             color="#ffffff" 
           />
-          <Text style={styles.controlButtonText}>
-            {isTracking ? "Stop Sharing" : "Start Sharing"}
-          </Text>
         </TouchableOpacity>
 
-        <View style={styles.secondaryControls}>
-          <TouchableOpacity
-            style={[
-              styles.controlButton, 
-              styles.secondaryButton,
-              // Always allow tapping; we'll fetch a fresh location if needed
-              (!currentLocation || myLocationLoading) && { opacity: 0.85 }
-            ]}
-            onPress={handleCenterOnUser}
-            disabled={myLocationLoading}
-            activeOpacity={0.7}
-          >
-            {myLocationLoading ? (
-              <ActivityIndicator size="small" color="#3b82f6" />
-            ) : (
-              <Ionicons name="locate" size={18} color="#3b82f6" />
-            )}
-            <Text style={styles.secondaryButtonText}>My Location</Text>
-          </TouchableOpacity>
+        <TouchableOpacity
+          style={[
+            styles.controlButton, 
+            styles.secondaryButton,
+            (!currentLocation || myLocationLoading) && { opacity: 0.85 }
+          ]}
+          onPress={handleCenterOnUser}
+          disabled={myLocationLoading}
+          activeOpacity={0.7}
+        >
+          {myLocationLoading ? (
+            <ActivityIndicator size="small" color="#3b82f6" />
+          ) : (
+            <Ionicons name="locate" size={20} color="#3b82f6" />
+          )}
+        </TouchableOpacity>
 
-          <TouchableOpacity
-            style={[
-              styles.controlButton, 
-              styles.secondaryButton,
-              (groupMembers.length === 0 || centerLoading) && { opacity: 0.5 }
-            ]}
-            onPress={handleCenterOnGroup}
-            disabled={groupMembers.length === 0 || centerLoading}
-            activeOpacity={0.7}
-          >
-            {centerLoading ? (
-              <ActivityIndicator size="small" color="#3b82f6" />
-            ) : (
-              <Ionicons name="people" size={18} color="#3b82f6" />
-            )}
-            <Text style={styles.secondaryButtonText}>
-              Group View ({totalMembers})
-            </Text>
-          </TouchableOpacity>
-        </View>
+        <TouchableOpacity
+          style={[
+            styles.controlButton, 
+            styles.secondaryButton,
+            (groupMembers.length === 0 || centerLoading) && { opacity: 0.5 }
+          ]}
+          onPress={handleCenterOnGroup}
+          disabled={groupMembers.length === 0 || centerLoading}
+          activeOpacity={0.7}
+        >
+          {centerLoading ? (
+            <ActivityIndicator size="small" color="#3b82f6" />
+          ) : (
+            <Ionicons name="map" size={20} color="#3b82f6" />
+          )}
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[styles.controlButton, styles.secondaryButton, styles.membersButton]}
+          onPress={openMembersSheet}
+          activeOpacity={0.7}
+        >
+          <Ionicons name="people" size={18} color="#3b82f6" />
+          <Text style={styles.memberCount}>{totalMembers}</Text>
+        </TouchableOpacity>
       </View>
 
-  {/* (Removed) Floating SOS: moved into header */}
+      {/* Group Members Panel - Now accessed via button */}
 
       {/* Member bottom sheet */}
       {selectedMember && (
@@ -643,7 +638,7 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
                 onPress={() => {
                   setCenterOnCoords({ lat: selectedMember.lat, lng: selectedMember.lng, zoom: 19 })
                   setCenterCoordsKey((k) => k + 1)
-                  showToast(`Centered on ${selectedMember.name || 'member'}`, 'info')
+                  // showToast(`Centered on ${selectedMember.name || 'member'}`, 'info')
                   hideMemberSheet()
                 }}
               >
@@ -723,27 +718,45 @@ export default function MainScreenOSMTest({ group, onBack }: MainScreenOSMTestPr
               {groupMembers.map((member) => {
                 const STALE_MS = 120000; // 2 minutes
                 const isRecent = new Date().getTime() - new Date(member.timestamp).getTime() < STALE_MS;
+                const presence = appStatesByUser[member.id]
+                const dotColor = presence === 'background' ? '#f59e0b' : (isRecent ? '#10b981' : '#9ca3af')
+                const statusLabel = presence === 'background' ? 'Minimized' : (isRecent ? 'Active' : 'Stopped sharing')
                 return (
                   <View key={member.id} style={styles.memberItem}>
-                    <View style={styles.memberInfo}>
-                      <View style={[styles.statusDot, { backgroundColor: isRecent ? '#10b981' : '#f59e0b' }]} />
+                    <TouchableOpacity 
+                      style={styles.memberInfo}
+                      onPress={() => {
+                        closeMembersSheet()
+                        // Center on member's location immediately
+                        setCenterOnCoords({
+                          lat: member.lat,
+                          lng: member.lng,
+                          zoom: 17
+                        })
+                        setCenterCoordsKey(prev => prev + 1)
+                        showToast(`Centered on ${member.name}`, 'info')
+                      }}
+                    >
+                      <View style={[styles.statusDot, { backgroundColor: dotColor }]} />
                       <View style={styles.memberDetails}>
                         <Text style={styles.memberName}>{member.name}</Text>
-                        <Text style={styles.memberStatus}>
-                          {isRecent ? 'Active' : 'Stopped sharing'} • {new Date(member.timestamp).toLocaleTimeString()}
-                        </Text>
+                        <Text style={styles.memberStatus}>{statusLabel} • {new Date(member.timestamp).toLocaleTimeString()}</Text>
                       </View>
-                    </View>
+                    </TouchableOpacity>
                     <View style={styles.memberActionsRow}>
                       <TouchableOpacity
                         style={[styles.memberActionBtn, !isRecent && { opacity: 0.6 }]}
-                        onPress={() => { closeMembersSheet(); setTimeout(() => { setSelectedMember(member as any); showMemberSheet(); }, 200) }}
-                      >
-                        <Ionicons name="information-circle-outline" size={16} color="#3b82f6" />
-                      </TouchableOpacity>
-                      <TouchableOpacity
-                        style={[styles.memberActionBtn, !isRecent && { opacity: 0.6 }]}
-                        onPress={() => { closeMembersSheet(); setTimeout(() => { setSelectedMember(member as any); showMemberSheet(); }, 200) }}
+                        onPress={() => {
+                          closeMembersSheet()
+                          // Open in maps app
+                          if (Platform.OS === 'ios') {
+                            openInAppleMaps(member.lat, member.lng, member.name)
+                            showToast('Opening Apple Maps…', 'info')
+                          } else {
+                            openInGoogleMaps(member.lat, member.lng, member.name)
+                            showToast('Opening Google Maps…', 'info')
+                          }
+                        }}
                       >
                         <Ionicons name="navigate" size={16} color="#3b82f6" />
                       </TouchableOpacity>
@@ -822,51 +835,126 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
     backgroundColor: "#1a1a1a",
+    paddingTop: 60,
   },
-  header: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 16,
-    backgroundColor: '#2d2d2d',
-    paddingTop: 50,
-    elevation: 4,
+  map: {
+    flex: 1,
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    overflow: 'hidden',
+  },
+  groupHeader: {
+    position: "absolute",
+    bottom: 0,
+    left: 0,
+    right: 0,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0, 0, 0, 0.95)",
+    borderTopLeftRadius: 20,
+    borderTopRightRadius: 20,
+    paddingTop: 20,
+    paddingBottom: 50,
+    paddingHorizontal: 20,
+    minHeight: 120,
+    zIndex: 500,
     shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.25,
-    shadowRadius: 3.84,
+    shadowOffset: { width: 0, height: -2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 8,
+    elevation: 8,
   },
   backButton: {
-    padding: 8,
-    backgroundColor: '#10b981',
-    borderRadius: 8,
-    marginRight: 12,
+    padding: 12,
+    backgroundColor: "rgba(59, 130, 246, 0.95)",
+    borderRadius: 12,
+    marginRight: 16,
+    shadowColor: '#3b82f6',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 4,
   },
-  headerContent: {
+  groupInfo: {
+    flex: 1,
+    marginLeft: 4,
+  },
+  groupName: {
+    color: "#ffffff",
+    fontSize: 20,
+    fontWeight: "700",
+    letterSpacing: 0.5,
+  },
+  groupCode: {
+    color: "#a8a8a8",
+    fontSize: 13,
+    marginTop: 3,
+    fontWeight: "500",
+  },
+  sosButton: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    backgroundColor: "#ef4444",
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 999,
+    shadowColor: '#ef4444',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 4,
+  },
+  sosText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "700",
+    letterSpacing: 0.5,
+  },
+  controlPanel: {
+    position: "absolute",
+    bottom: 120,
+    right: 16,
+    flexDirection: "column",
+    gap: 8,
+    zIndex: 1000,
+  },
+  membersPanel: {
+    position: "absolute",
+    bottom: 20,
+    left: 16,
+    right: 80,
+    backgroundColor: "rgba(0, 0, 0, 0.9)",
+    borderRadius: 12,
+    zIndex: 999,
+  },
+  membersPanelHeader: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    padding: 20,
+  },
+  membersHeaderContent: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
     flex: 1,
   },
-  title: {
+  membersPanelTitle: {
     color: "#ffffff",
-    fontSize: 18,
-    fontWeight: "bold",
+    fontSize: 16,
+    fontWeight: "600",
   },
-  subtitle: {
-    color: "#6b7280",
-    fontSize: 12,
-    marginTop: 2,
+  statusIndicators: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    marginLeft: 8,
   },
-  sosHeaderButton: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#ef4444',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-    borderRadius: 999,
-  },
-  sosHeaderText: {
-    color: '#ffffff',
-    fontWeight: '800',
-    letterSpacing: 1,
+  statusItem: {
+    flexDirection: "row",
+    alignItems: "center",
   },
   locationStatus: {
     backgroundColor: '#2d2d2d',
@@ -877,11 +965,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-  },
-  statusItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
   },
   statusText: {
     fontSize: 12,
@@ -896,24 +979,21 @@ const styles = StyleSheet.create({
     borderColor: '#10b981',
     position: 'relative',
   },
-  map: {
-    flex: 1,
-  },
-  controlPanel: {
-    backgroundColor: '#2d2d2d',
-    margin: 16,
-    borderRadius: 12,
-    padding: 16,
+  secondaryControls: {
+    flexDirection: 'row',
     gap: 12,
   },
   controlButton: {
-    flexDirection: 'row',
+    width: 48,
+    height: 48,
+    borderRadius: 24,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderRadius: 8,
-    gap: 8,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 2 },
+    shadowOpacity: 0.3,
+    shadowRadius: 4,
+    elevation: 5,
   },
   primaryButton: {
     backgroundColor: '#10b981',
@@ -921,23 +1001,27 @@ const styles = StyleSheet.create({
   activeButton: {
     backgroundColor: '#ef4444',
   },
+  secondaryButton: {
+    backgroundColor: 'rgba(255, 255, 255, 0.9)',
+  },
+  membersButton: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    flexDirection: 'column',
+    justifyContent: 'center',
+    alignItems: 'center',
+  },
+  memberCount: {
+    fontSize: 10,
+    fontWeight: 'bold',
+    color: '#3b82f6',
+    marginTop: 2,
+  },
   controlButtonText: {
     color: '#ffffff',
     fontSize: 16,
     fontWeight: '600',
-  },
-  secondaryControls: {
-    flexDirection: 'row',
-    gap: 12,
-  },
-  secondaryButton: {
-    flex: 1,
-    backgroundColor: '#404040',
-  },
-  secondaryButtonText: {
-    color: '#3b82f6',
-    fontSize: 14,
-    fontWeight: '500',
   },
   // debugInfo removed
   errorContainer: {
@@ -954,31 +1038,6 @@ const styles = StyleSheet.create({
   backButtonText: {
     color: '#ffffff',
     fontWeight: 'bold',
-  },
-  // Group Members Panel Styles
-  membersPanel: {
-    backgroundColor: '#2d2d2d',
-    marginHorizontal: 16,
-    marginTop: 8,
-    borderRadius: 12,
-    overflow: 'hidden',
-  },
-  membersPanelHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    padding: 16,
-    backgroundColor: '#2d2d2d',
-  },
-  membersHeaderContent: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  membersPanelTitle: {
-    color: '#ffffff',
-    fontSize: 14,
-    fontWeight: '600',
   },
   membersList: {
     backgroundColor: '#1a1a1a',
@@ -1056,6 +1115,7 @@ const styles = StyleSheet.create({
     right: 0,
     bottom: 0,
     backgroundColor: 'rgba(0,0,0,0.4)',
+    zIndex: 1900,
   },
   sheet: {
     position: 'absolute',
@@ -1165,6 +1225,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.3,
     shadowRadius: 8,
     elevation: 10,
+    zIndex: 2000,
   },
   membersHeaderRow: {
     flexDirection: 'row',
@@ -1198,6 +1259,7 @@ const styles = StyleSheet.create({
     shadowOpacity: 0.3,
     shadowRadius: 8,
     elevation: 10,
+    zIndex: 2000,
   },
   sosHeaderRow: {
     flexDirection: 'row',

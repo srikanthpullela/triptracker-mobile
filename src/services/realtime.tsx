@@ -23,10 +23,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   const { user } = useAuth()
 
   useEffect(() => {
-    // Monitor connection status
-    supabase.realtime.onOpen(() => setIsConnected(true))
-    supabase.realtime.onClose(() => setIsConnected(false))
-
+    // Supabase Realtime client doesn't expose onOpen/onClose on the typed client in some SDK versions.
+    // Instead, update `isConnected` when channels are subscribed/unsubscribed below.
     return () => {
       if (activeChannel) {
         supabase.removeChannel(activeChannel)

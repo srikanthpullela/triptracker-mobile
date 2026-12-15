@@ -4,6 +4,7 @@ import type React from "react"
 import { createContext, useContext, useEffect, useState, useRef } from "react"
 import * as Notifications from "expo-notifications"
 import { Alert, AppState, type AppStateStatus, Linking } from "react-native"
+import Constants from 'expo-constants'
 import { supabase } from "./supabase"
 import { useAuth } from "./auth"
 import { useGroups } from "./groups"
@@ -51,6 +52,7 @@ interface NotificationContextType {
   scheduleLocalNotification: (title: string, body: string, data?: any) => Promise<void>
   clearAllNotifications: () => Promise<void>
   getNotificationHistory: () => Promise<any[]>
+  sendSosPushToGroup: (groupId: string, title: string, body: string) => Promise<void>
 }
 
 const defaultSettings: NotificationSettings = {
@@ -188,6 +190,29 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
       case "battery_optimization":
         // Could open settings or show battery optimization guide
         break
+      case "sos":
+        try {
+          const groupId = data?.groupId
+          Alert.alert(
+            "SOS Alert",
+            response.notification.request.content.body || "A group member sent an SOS",
+            [
+              { text: "Dismiss", style: "cancel" },
+              {
+                text: "Open Group",
+                onPress: async () => {
+                  // Attempt to navigate if navigation is available, otherwise open app
+                  // If your app exposes a URL scheme, you can deep link to the group screen here.
+                  // For now, just bring the app to foreground (handled automatically) and log.
+                  console.log("SOS tapped - groupId:", groupId)
+                },
+              },
+            ],
+          )
+        } catch (e) {
+          console.warn('Error handling SOS notification tap', e)
+        }
+        break
     }
   }
 
@@ -252,28 +277,118 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         if (!granted) return
       }
 
-      const tokenData = await Notifications.getExpoPushTokenAsync({
-        projectId: "your-expo-project-id", // Replace with your actual project ID
-      })
+      // Get Expo Push Token
+      const projectId = (Constants.expoConfig?.extra as any)?.eas?.projectId || (Constants as any)?.easConfig?.projectId
+      const tokenData = await Notifications.getExpoPushTokenAsync(
+        projectId ? { projectId } : undefined as any
+      )
       const token = tokenData.data
       setExpoPushToken(token)
 
-      // Store token in database for server-side notifications
+      // Get FCM Token for direct Firebase messaging
+      let fcmToken = null
+      try {
+        const messagingModule = await import('@react-native-firebase/messaging')
+        const messaging = (messagingModule && (messagingModule.default || messagingModule)) as any
+        if (messaging && typeof messaging === 'function') {
+          const messagingInstance = messaging()
+          if (messagingInstance && messagingInstance.getToken) {
+            fcmToken = await messagingInstance.getToken()
+            console.log('FCM Token:', fcmToken)
+          }
+        }
+      } catch (fcmError) {
+        console.log('FCM Token not available (development mode):', fcmError)
+      }
+
+      // Store tokens in database for server-side notifications
       if (user && token) {
         await supabase
           .from("users")
           .update({
             expo_push_token: token,
+            fcm_token: fcmToken,
           })
           .eq("id", user.id)
       }
 
-      // Store token locally
+      // Store tokens locally
       await AsyncStorage.setItem("expo_push_token", token)
+      if (fcmToken) {
+        await AsyncStorage.setItem("fcm_token", fcmToken)
+      }
     } catch (error) {
       console.error("Error registering for push notifications:", error)
     }
   }
+
+  // Create Android channels for SOS / location notifications (no-op on iOS)
+  useEffect(() => {
+    try {
+      if (Notifications.setNotificationChannelAsync) {
+        // sos-alerts channel
+        Notifications.setNotificationChannelAsync('sos-alerts', {
+          name: 'SOS Alerts',
+          importance: Notifications.AndroidImportance.MAX || 5,
+          sound: 'default',
+        }).catch(() => {})
+
+        // location-sharing channel (foreground service)
+        Notifications.setNotificationChannelAsync('location-sharing', {
+          name: 'Location Sharing',
+          importance: Notifications.AndroidImportance.DEFAULT || 3,
+          sound: 'default',
+        }).catch(() => {})
+      }
+    } catch (e) {
+      // ignore in Expo Go
+    }
+  }, [])
+
+  // Optional: Setup Firebase Messaging handlers when available (native builds only)
+  useEffect(() => {
+    let unsubOnMessage: any = null
+    let unsubOnOpenedApp: any = null
+
+    const setupFirebase = async () => {
+      try {
+        const messagingModule = await import('@react-native-firebase/messaging')
+        // The dynamic import returns a module; the default export is the callable function
+        const messaging = (messagingModule && (messagingModule.default || messagingModule)) as any
+        if (messaging && typeof messaging === 'function') {
+          const messagingInstance = messaging()
+          if (messagingInstance && messagingInstance.onMessage) {
+            unsubOnMessage = messagingInstance.onMessage(async (remoteMessage: any) => {
+              console.log('FCM foreground message', remoteMessage)
+              // Optionally convert FCM message to local notification
+              if (remoteMessage?.notification) {
+                await scheduleLocalNotification(remoteMessage.notification.title || 'Notification', remoteMessage.notification.body || '', remoteMessage.data)
+              }
+            })
+          }
+
+          if (messagingInstance && messagingInstance.onNotificationOpenedApp) {
+            unsubOnOpenedApp = messagingInstance.onNotificationOpenedApp((remoteMessage: any) => {
+              console.log('FCM opened from background', remoteMessage)
+              if (remoteMessage?.data?.type === 'sos') {
+                // handle sos tap similarly
+                Alert.alert('SOS Alert', remoteMessage.notification?.body || 'SOS received')
+              }
+            })
+          }
+        }
+      } catch (e) {
+        // Firebase not available in Expo Go — ignore
+      }
+    }
+
+    setupFirebase()
+
+    return () => {
+      try { if (unsubOnMessage) unsubOnMessage(); } catch {}
+      try { if (unsubOnOpenedApp) unsubOnOpenedApp(); } catch {}
+    }
+  }, [])
 
   const updateSettings = async (newSettings: Partial<NotificationSettings>) => {
     const updatedSettings = { ...settings, ...newSettings }
@@ -289,6 +404,90 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         cooldown: 300000, // 5 minutes
       }),
     )
+  }
+
+  // Send Expo push notifications to all members of a group except the current user
+  const sendSosPushToGroup = async (groupId: string, title: string, body: string) => {
+    try {
+      if (!user) {
+        console.log("🚨 SOS: No user authenticated")
+        return
+      }
+      
+      console.log(`🚨 SOS: Sending to group ${groupId}: ${title} - ${body}`)
+      
+      // Query group members' expo tokens with timeout
+      const queryPromise = supabase
+        .from('group_members')
+        .select('user_id, user:users(expo_push_token)')
+        .eq('group_id', groupId)
+
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('SOS group members query timeout')), 8000)
+      })
+
+      const { data, error } = await Promise.race([queryPromise, timeoutPromise]) as any
+
+      if (error) {
+        console.warn('🚨 SOS: Failed to fetch group member tokens:', error)
+        return
+      }
+
+      const tokens = (data || [])
+        .filter((row: any) => row.user_id !== user.id)
+        .map((row: any) => row.user?.expo_push_token)
+        .filter((t: any) => typeof t === 'string' && t.length > 0)
+
+      console.log(`🚨 SOS: Found ${tokens.length} valid push tokens`)
+
+      if (!tokens.length) {
+        console.log("🚨 SOS: No valid push tokens found for group members")
+        return
+      }
+
+      // Chunk into batches of up to 100 tokens
+      const chunks: string[][] = []
+      for (let i = 0; i < tokens.length; i += 100) {
+        chunks.push(tokens.slice(i, i + 100))
+      }
+
+      const sendPromises = chunks.map(async (chunk) => {
+        const messages = chunk.map((to) => ({
+          to,
+          sound: 'default',
+          title,
+          body,
+          data: { type: 'sos', groupId },
+          priority: 'high',
+          channelId: 'sos-alerts',
+        }))
+
+        const pushPromise = fetch('https://exp.host/--/api/v2/push/send', {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(messages),
+        })
+
+        const pushTimeoutPromise = new Promise((_, reject) => {
+          setTimeout(() => reject(new Error('SOS push notification timeout')), 10000)
+        })
+
+        try {
+          await Promise.race([pushPromise, pushTimeoutPromise])
+          console.log(`✅ SOS: Successfully sent push notifications to ${chunk.length} devices`)
+        } catch (e) {
+          console.warn('🚨 SOS: Expo push send failed:', e)
+        }
+      })
+
+      await Promise.all(sendPromises)
+      console.log("✅ SOS: All push notifications sent")
+    } catch (e) {
+      console.warn('🚨 SOS: sendSosPushToGroup error:', e)
+    }
   }
 
   const isQuietHours = (): boolean => {
@@ -411,6 +610,7 @@ export function NotificationProvider({ children }: { children: React.ReactNode }
         scheduleLocalNotification,
         clearAllNotifications,
         getNotificationHistory,
+  sendSosPushToGroup,
       }}
     >
       {children}

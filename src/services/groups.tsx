@@ -23,6 +23,7 @@ interface GroupContextType {
   loadUserGroups: () => Promise<void>
   loadGroupMembers: (groupId: string) => Promise<void>
   generateInviteLink: (groupId: string) => string
+  subscribeToGroupChanges: (groupId: string, onMemberChange: (event: 'joined' | 'left', userName: string) => void) => () => void
 }
 
 const GroupContext = createContext<GroupContextType | undefined>(undefined)
@@ -37,23 +38,43 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     if (user) {
+      console.log("👤 User authenticated, loading groups...")
       loadUserGroups()
-      loadActiveGroup()
     }
   }, [user])
+
+  // Load active group after groups are loaded
+  useEffect(() => {
+    if (user && groups.length > 0) {
+      console.log("📋 Groups loaded, checking for active group...")
+      loadActiveGroup()
+    }
+  }, [user, groups])
 
   const loadActiveGroup = async () => {
     try {
       const activeGroupId = await AsyncStorage.getItem("active_group_id")
-      if (activeGroupId) {
+      console.log("🔍 Checking for stored active group:", activeGroupId ? activeGroupId.substring(0, 8) + "..." : "none")
+      
+      if (activeGroupId && groups.length > 0) {
         const group = groups.find((g) => g.id === activeGroupId)
         if (group) {
+          console.log("✅ Found stored active group:", group.name)
           setActiveGroupState(group)
           await loadGroupMembers(group.id)
+        } else {
+          console.log("⚠️ Stored group not found in user's groups, clearing storage")
+          await AsyncStorage.removeItem("active_group_id")
         }
       }
     } catch (error) {
-      console.error("Error loading active group:", error)
+      console.error("🚨 Error loading active group:", error)
+      // Clear potentially corrupted storage
+      try {
+        await AsyncStorage.removeItem("active_group_id")
+      } catch (clearError) {
+        console.error("Failed to clear active group storage:", clearError)
+      }
     }
   }
 
@@ -169,19 +190,31 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
     if (!user) return { error: "User not authenticated" }
 
     try {
-      const { error } = await supabase.from("group_members").delete().eq("group_id", groupId).eq("user_id", user.id)
+      console.log(`👋 Leaving group ${groupId}`)
+      
+      // Use timeout protection for leaving group
+      const leavePromise = supabase.from("group_members").delete().eq("group_id", groupId).eq("user_id", user.id)
+
+      const timeoutPromise = new Promise((_, reject) => {
+        setTimeout(() => reject(new Error('Leave group timeout')), 8000)
+      })
+
+      const { error } = await Promise.race([leavePromise, timeoutPromise]) as any
 
       if (error) throw error
 
+      console.log(`✅ Successfully left group ${groupId}`)
+
       // If this was the active group, clear it
       if (activeGroup?.id === groupId) {
+        console.log("🔄 Clearing active group as user left it")
         await setActiveGroup(null)
       }
 
       await loadUserGroups()
       return {}
     } catch (error: any) {
-      console.error("Error leaving group:", error)
+      console.error("🚨 Error leaving group:", error)
       return { error: error.message || "Failed to leave group" }
     }
   }
@@ -302,37 +335,70 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
     if (!user) return
 
     try {
-      const { data, error } = await supabase
-        .from("group_members")
-        .select(`
-          group:groups(*)
-        `)
-        .eq("user_id", user.id)
+      console.log("🔍 Loading user groups...")
+      
+      // Add timeout to prevent hanging
+      const result = await Promise.race([
+        supabase
+          .from("group_members")
+          .select(`
+            group:groups(*)
+          `)
+          .eq("user_id", user.id),
+        new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('Groups loading timeout')), 8000)
+        )
+      ]) as any
 
-      if (error) throw error
+      const { data, error } = result
 
-  const userGroups = (data?.map((item: any) => item.group as Group).filter(Boolean) as Group[]) || []
-  setGroups(userGroups)
+      if (error) {
+        console.error("🚨 Error loading groups:", error)
+        throw error
+      }
+
+      const userGroups = (data?.map((item: any) => item.group as Group).filter(Boolean) as Group[]) || []
+      console.log(`✅ Loaded ${userGroups.length} user groups`)
+      setGroups(userGroups)
     } catch (error) {
-      console.error("Error loading user groups:", error)
+      console.error("🚨 Error loading user groups:", error)
+      // Don't throw error - allow app to continue with empty groups
+      setGroups([])
     }
   }
 
   const loadGroupMembers = async (groupId: string) => {
     try {
-      const { data, error } = await supabase
-        .from("group_members")
-        .select(`
-          *,
-          user:users(*)
-        `)
-        .eq("group_id", groupId)
-        .order("joined_at", { ascending: true })
+      console.log("🔍 Loading group members for:", groupId.substring(0, 8) + "...")
+      
+      // Add timeout to prevent hanging
+      const result = await Promise.race([
+        supabase
+          .from("group_members")
+          .select(`
+            *,
+            user:users(*)
+          `)
+          .eq("group_id", groupId)
+          .order("joined_at", { ascending: true }),
+        new Promise((_, reject) => 
+          setTimeout(() => reject(new Error('Group members loading timeout')), 5000)
+        )
+      ]) as any
 
-      if (error) throw error
+      const { data, error } = result
+
+      if (error) {
+        console.error("🚨 Error loading group members:", error)
+        throw error
+      }
+      
+      console.log(`✅ Loaded ${data?.length || 0} group members`)
       setGroupMembers(data || [])
     } catch (error) {
-      console.error("Error loading group members:", error)
+      console.error("🚨 Error loading group members:", error)
+      // Don't throw error - allow app to continue
+      setGroupMembers([])
     }
   }
 
@@ -342,6 +408,68 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
 
     // In a real app, this would be a deep link
     return `https://triptracker.app/join/${group.code}`
+  }
+
+  const subscribeToGroupChanges = (groupId: string, onMemberChange: (event: 'joined' | 'left', userName: string) => void) => {
+    console.log(`🔔 Subscribing to group membership changes for group ${groupId}`)
+    
+    const channel = supabase
+      .channel(`group_members_${groupId}`)
+      .on(
+        'postgres_changes',
+        {
+          event: '*',
+          schema: 'public',
+          table: 'group_members',
+          filter: `group_id=eq.${groupId}`,
+        },
+        async (payload) => {
+          console.log('🔔 Group membership change:', payload)
+          
+          try {
+            if (payload.eventType === 'INSERT') {
+              // Someone joined the group
+              const newMember = payload.new as any
+              if (newMember.user_id !== user?.id) {
+                // Fetch user name
+                const { data: userData } = await supabase
+                  .from('users')
+                  .select('name')
+                  .eq('id', newMember.user_id)
+                  .single()
+                
+                if (userData) {
+                  onMemberChange('joined', userData.name)
+                }
+              }
+            } else if (payload.eventType === 'DELETE') {
+              // Someone left the group
+              const oldMember = payload.old as any
+              if (oldMember.user_id !== user?.id) {
+                // Fetch user name
+                const { data: userData } = await supabase
+                  .from('users')
+                  .select('name')
+                  .eq('id', oldMember.user_id)
+                  .single()
+                
+                if (userData) {
+                  onMemberChange('left', userData.name)
+                }
+              }
+            }
+          } catch (error) {
+            console.error('Error processing group membership change:', error)
+          }
+        }
+      )
+      .subscribe()
+
+    // Return unsubscribe function
+    return () => {
+      console.log(`🔔 Unsubscribing from group membership changes for group ${groupId}`)
+      supabase.removeChannel(channel)
+    }
   }
 
   return (
@@ -362,6 +490,7 @@ export function GroupProvider({ children }: { children: React.ReactNode }) {
         loadUserGroups,
         loadGroupMembers,
         generateInviteLink,
+        subscribeToGroupChanges,
       }}
     >
       {children}
